@@ -20,7 +20,7 @@ AutoRoom needs permission to view and connect to the source, move members, and c
 
 ## Member Commands
 
-After creating a room, AutoRoom posts an interactive control panel in its chat. Use it to change room access, allow or deny members and roles with searchable pickers, or view the current settings. This uses the room's built-in voice-channel chat, or its separate legacy text channel when that option is enabled. The text commands below remain available as a fallback. A server-managed room only shows the settings command because it has no member owner.
+After creating a room, AutoRoom posts an interactive control panel in its chat. Use it to change room access, allow or deny members and roles with searchable pickers, view the current settings, or click **Commands** to see the text-command help privately. This uses the room's built-in voice-channel chat, or its separate legacy text channel when that option is enabled. The text commands below remain available as a fallback. A server-managed room only shows the settings command because it has no member owner.
 
 | Command | Description |
 | --- | --- |
