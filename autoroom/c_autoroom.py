@@ -73,30 +73,30 @@ class AutoRoomTargetView(discord.ui.View):
         super().__init__(timeout=120)
         self.cog = cog
         self.access = access
-        user_select = discord.ui.UserSelect(
+        self.user_select = discord.ui.UserSelect(
             placeholder="Choose a member",
             min_values=1,
             max_values=1,
         )
-        user_select.callback = self._select_user
-        self.add_item(user_select)
-        role_select = discord.ui.RoleSelect(
+        self.user_select.callback = self._select_user
+        self.add_item(self.user_select)
+        self.role_select = discord.ui.RoleSelect(
             placeholder="Or choose a role",
             min_values=1,
             max_values=1,
         )
-        role_select.callback = self._select_role
-        self.add_item(role_select)
+        self.role_select.callback = self._select_role
+        self.add_item(self.role_select)
 
-    async def _select_user(
-        self, interaction: discord.Interaction, select: discord.ui.UserSelect
-    ) -> None:
-        await self.cog._panel_apply_target(interaction, self.access, select.values[0])
+    async def _select_user(self, interaction: discord.Interaction) -> None:
+        await self.cog._panel_apply_target(
+            interaction, self.access, self.user_select.values[0]
+        )
 
-    async def _select_role(
-        self, interaction: discord.Interaction, select: discord.ui.RoleSelect
-    ) -> None:
-        await self.cog._panel_apply_target(interaction, self.access, select.values[0])
+    async def _select_role(self, interaction: discord.Interaction) -> None:
+        await self.cog._panel_apply_target(
+            interaction, self.access, self.role_select.values[0]
+        )
 
 
 class AutoRoomCommands(MixinMeta, ABC):
@@ -485,7 +485,7 @@ class AutoRoomCommands(MixinMeta, ABC):
             to_modify = member_roles or [source_channel.guild.default_role]
             if access in ("deny", "lock") and asc["permission_mode"] == "roles":
                 for role_id in asc["role_access_allow"]:
-                    role = ctx.guild.get_role(role_id)
+                    role = guild.get_role(role_id)
                     if role and role not in protected_roles:
                         perms.update(
                             role,
