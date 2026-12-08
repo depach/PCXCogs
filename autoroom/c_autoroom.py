@@ -14,6 +14,91 @@ from .pcx_lib import Perms, SettingDisplay, delete
 MAX_CHANNEL_NAME_LENGTH = 100
 
 
+class AutoRoomPanel(discord.ui.View):
+    """Persistent controls posted in owner-managed AutoRooms."""
+
+    def __init__(self, cog: Any) -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.select(
+        custom_id="autoroom:access",
+        placeholder="Change room access",
+        options=[
+            discord.SelectOption(label="Public", value="allow"),
+            discord.SelectOption(label="Locked", value="lock"),
+            discord.SelectOption(label="Private", value="deny"),
+        ],
+    )
+    async def access_select(
+        self, interaction: discord.Interaction, select: discord.ui.Select
+    ) -> None:
+        await self.cog._panel_set_access(interaction, select.values[0])
+
+    @discord.ui.button(
+        label="Allow",
+        style=discord.ButtonStyle.success,
+        custom_id="autoroom:allow",
+    )
+    async def allow_button(
+        self, interaction: discord.Interaction, _button: discord.ui.Button
+    ) -> None:
+        await self.cog._panel_start_target_selection(interaction, "allow")
+
+    @discord.ui.button(
+        label="Deny",
+        style=discord.ButtonStyle.danger,
+        custom_id="autoroom:deny",
+    )
+    async def deny_button(
+        self, interaction: discord.Interaction, _button: discord.ui.Button
+    ) -> None:
+        await self.cog._panel_start_target_selection(interaction, "deny")
+
+    @discord.ui.button(
+        label="Settings",
+        style=discord.ButtonStyle.secondary,
+        custom_id="autoroom:settings",
+    )
+    async def settings_button(
+        self, interaction: discord.Interaction, _button: discord.ui.Button
+    ) -> None:
+        await self.cog._panel_show_settings(interaction)
+
+
+class AutoRoomTargetView(discord.ui.View):
+    """Ephemeral searchable user and role pickers for access changes."""
+
+    def __init__(self, cog: Any, access: str) -> None:
+        super().__init__(timeout=120)
+        self.cog = cog
+        self.access = access
+        user_select = discord.ui.UserSelect(
+            placeholder="Choose a member",
+            min_values=1,
+            max_values=1,
+        )
+        user_select.callback = self._select_user
+        self.add_item(user_select)
+        role_select = discord.ui.RoleSelect(
+            placeholder="Or choose a role",
+            min_values=1,
+            max_values=1,
+        )
+        role_select.callback = self._select_role
+        self.add_item(role_select)
+
+    async def _select_user(
+        self, interaction: discord.Interaction, select: discord.ui.UserSelect
+    ) -> None:
+        await self.cog._panel_apply_target(interaction, self.access, select.values[0])
+
+    async def _select_role(
+        self, interaction: discord.Interaction, select: discord.ui.RoleSelect
+    ) -> None:
+        await self.cog._panel_apply_target(interaction, self.access, select.values[0])
+
+
 class AutoRoomCommands(MixinMeta, ABC):
     """The autoroom command."""
 
@@ -311,15 +396,7 @@ class AutoRoomCommands(MixinMeta, ABC):
         they too will be disconnected. Keep in mind that if the server is using
         member roles, denying roles will probably not work as expected.
         """
-        if not ctx.guild:
-            return
-        if await self._process_allow_deny(ctx, "deny", member_or_role=member_or_role):
-            channel = self._get_current_voice_channel(ctx.message.author)
-            if not channel or not channel.permissions_for(ctx.guild.me).move_members:
-                return
-            for member in channel.members:
-                if not channel.permissions_for(member).connect:
-                    await member.move_to(None, reason="AutoRoom: Deny user")
+        await self._process_allow_deny(ctx, "deny", member_or_role=member_or_role)
 
     async def _process_allow_deny(
         self,
@@ -328,29 +405,56 @@ class AutoRoomCommands(MixinMeta, ABC):
         *,
         member_or_role: discord.Role | discord.Member | None = None,
     ) -> bool:
-        """Actually do channel edit for allow/deny."""
+        """Apply an allow/deny command and send command-specific feedback."""
         if not ctx.guild:
             return False
         autoroom_channel, autoroom_info = await self._get_autoroom_channel_and_info(ctx)
         if not autoroom_channel or not autoroom_info:
             return False
+        if not isinstance(ctx.author, discord.Member):
+            return False
 
-        if not autoroom_channel.permissions_for(autoroom_channel.guild.me).manage_roles:
+        succeeded, denied_message = await self._apply_allow_deny(
+            autoroom_channel,
+            autoroom_info,
+            ctx.author,
+            access,
+            member_or_role,
+        )
+        if not succeeded:
             await self._send_temp_error_message(
-                ctx,
+                ctx, denied_message or "I could not change this AutoRoom's access."
+            )
+            return False
+
+        await ctx.tick()
+        await delete(ctx.message, delay=5)
+        return True
+
+    async def _apply_allow_deny(
+        self,
+        autoroom_channel: discord.VoiceChannel,
+        autoroom_info: dict[str, Any],
+        actor: discord.Member,
+        access: str,
+        member_or_role: discord.Role | discord.Member | None = None,
+    ) -> tuple[bool, str | None]:
+        """Apply access overwrites and return a user-facing error when rejected."""
+        guild = autoroom_channel.guild
+        if not autoroom_channel.permissions_for(autoroom_channel.guild.me).manage_roles:
+            return (
+                False,
                 "I do not have the required permissions to do this. "
                 "Please let the staff know about this!",
             )
-            return False
 
-        source_channel = ctx.guild.get_channel(autoroom_info["source_channel"])
+        source_channel = guild.get_channel(autoroom_info["source_channel"])
         if not isinstance(source_channel, discord.VoiceChannel):
-            await self._send_temp_error_message(
-                ctx,
+            return (
+                False,
                 "it seems like the AutoRoom Source this AutoRoom was made from "
                 "no longer exists. Because of that, I can no longer modify this AutoRoom.",
             )
-            return False
 
         # Gather member roles and determine the lowest ranked member role
         member_roles = self.get_member_roles(source_channel)
@@ -360,18 +464,17 @@ class AutoRoomCommands(MixinMeta, ABC):
 
         asc = await self.get_autoroom_source_config(source_channel)
         if not asc:
-            await self._send_temp_error_message(
-                ctx,
+            return (
+                False,
                 "it seems like the AutoRoom Source this AutoRoom was made from "
                 "no longer exists. Because of that, I can no longer modify this AutoRoom.",
             )
-            return False
 
-        protected_roles = await self.get_bot_roles(ctx.guild)
-        if await self.config.guild(ctx.guild).mod_access():
-            protected_roles += await self.bot.get_mod_roles(ctx.guild)
-        if await self.config.guild(ctx.guild).admin_access():
-            protected_roles += await self.bot.get_admin_roles(ctx.guild)
+        protected_roles = await self.get_bot_roles(guild)
+        if await self.config.guild(guild).mod_access():
+            protected_roles += await self.bot.get_mod_roles(guild)
+        if await self.config.guild(guild).admin_access():
+            protected_roles += await self.bot.get_admin_roles(guild)
 
         perms = Perms(autoroom_channel.overwrites)
 
@@ -395,7 +498,7 @@ class AutoRoomCommands(MixinMeta, ABC):
             # If we are allowing a bot role, allow it
             if isinstance(
                 member_or_role, discord.Role
-            ) and member_or_role in await self.get_bot_roles(ctx.guild):
+            ) and member_or_role in await self.get_bot_roles(guild):
                 pass
             # Allow a specific user
             # - check if they have "connect" perm in the source channel
@@ -426,11 +529,11 @@ class AutoRoomCommands(MixinMeta, ABC):
         # - check that they aren't a mod/admin/owner/autoroom owner/bot itself, then deny user
         # Deny a specific role
         # - Check that it isn't a mod/admin role, then deny role
-        elif member_or_role == ctx.guild.me:
+        elif member_or_role == guild.me:
             denied_message = "why would I deny myself from entering your AutoRoom?"
-        elif member_or_role == ctx.message.author:
+        elif member_or_role == actor:
             denied_message = "don't be so hard on yourself! This is your AutoRoom!"
-        elif member_or_role == ctx.guild.owner:
+        elif member_or_role == guild.owner:
             denied_message = (
                 "I don't know if you know this, but that's the server owner... "
                 "I can't deny them from entering your AutoRoom."
@@ -451,8 +554,7 @@ class AutoRoomCommands(MixinMeta, ABC):
             denied_message = f"that's a moderator{role_suffix}, so I can't deny them from entering your AutoRoom."
 
         if denied_message:
-            await self._send_temp_error_message(ctx, denied_message)
-            return False
+            return False, denied_message
 
         for target in to_modify:
             if isinstance(target, discord.Member | discord.Role):
@@ -478,9 +580,181 @@ class AutoRoomCommands(MixinMeta, ABC):
                 overwrites=perms.overwrites or {},
                 reason="AutoRoom: Permission change",
             )
-        await ctx.tick()
-        await delete(ctx.message, delay=5)
-        return True
+        if access == "deny" and member_or_role is not None:
+            if autoroom_channel.permissions_for(guild.me).move_members:
+                for member in autoroom_channel.members:
+                    if not autoroom_channel.permissions_for(member).connect:
+                        await member.move_to(None, reason="AutoRoom: Deny user")
+        return True, None
+
+    async def _get_panel_autoroom(
+        self, interaction: discord.Interaction
+    ) -> tuple[discord.VoiceChannel | None, dict[str, Any] | None, str | None]:
+        """Resolve and authorize the AutoRoom for a panel interaction."""
+        guild = interaction.guild
+        if not guild or not isinstance(interaction.user, discord.Member):
+            return None, None, "this panel can only be used in a server."
+
+        panel_channel = interaction.channel
+        autoroom_channel = (
+            panel_channel
+            if isinstance(panel_channel, discord.VoiceChannel)
+            else None
+        )
+        if isinstance(panel_channel, discord.TextChannel):
+            all_channels = await self.config.all_channels()
+            for voice_channel_id, settings in all_channels.items():
+                if settings.get("associated_text_channel") == panel_channel.id:
+                    voice_channel = guild.get_channel(int(voice_channel_id))
+                    if isinstance(voice_channel, discord.VoiceChannel):
+                        autoroom_channel = voice_channel
+                        break
+
+        autoroom_info = await self.get_autoroom_info(autoroom_channel)
+        if not autoroom_channel or not autoroom_info:
+            return None, None, "this channel is not an AutoRoom."
+        if interaction.user.id != autoroom_info["owner"]:
+            return None, None, "only the AutoRoom owner can use these controls."
+        return autoroom_channel, autoroom_info, None
+
+    async def _panel_set_access(
+        self, interaction: discord.Interaction, access: str
+    ) -> None:
+        """Handle a room access selection."""
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        autoroom_channel, autoroom_info, message = await self._get_panel_autoroom(
+            interaction
+        )
+        if message:
+            await interaction.edit_original_response(content=message)
+            return
+
+        succeeded, message = await self._apply_allow_deny(
+            autoroom_channel,
+            autoroom_info,
+            interaction.user,
+            access,
+        )
+        if not succeeded:
+            await interaction.edit_original_response(content=message)
+            return
+
+        access_name = {"allow": "public", "lock": "locked", "deny": "private"}[
+            access
+        ]
+        await interaction.edit_original_response(
+            content=f"Room access changed to **{access_name}**."
+        )
+
+    async def _panel_start_target_selection(
+        self, interaction: discord.Interaction, access: str
+    ) -> None:
+        """Open ephemeral searchable user and role selectors."""
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        _autoroom_channel, _autoroom_info, message = await self._get_panel_autoroom(
+            interaction
+        )
+        if message:
+            await interaction.edit_original_response(content=message)
+            return
+
+        action = "allow" if access == "allow" else "deny"
+        await interaction.edit_original_response(
+            content=f"Choose a member or role to {action}.",
+            view=AutoRoomTargetView(self, action),
+        )
+
+    async def _panel_apply_target(
+        self,
+        interaction: discord.Interaction,
+        access: str,
+        target: discord.Member | discord.Role,
+    ) -> None:
+        """Apply an allow/deny selection and respond privately."""
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        autoroom_channel, autoroom_info, message = await self._get_panel_autoroom(
+            interaction
+        )
+        if message:
+            await interaction.edit_original_response(content=message, view=None)
+            return
+
+        succeeded, message = await self._apply_allow_deny(
+            autoroom_channel,
+            autoroom_info,
+            interaction.user,
+            access,
+            target,
+        )
+        if not succeeded:
+            await interaction.edit_original_response(content=message, view=None)
+            return
+
+        action = "Allowed" if access == "allow" else "Denied"
+        await interaction.edit_original_response(
+            content=f"{action} {target.mention}.",
+            view=None,
+        )
+
+    async def _panel_show_settings(self, interaction: discord.Interaction) -> None:
+        """Show a concise private snapshot of the current room settings."""
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        autoroom_channel, _autoroom_info, message = await self._get_panel_autoroom(
+            interaction
+        )
+        if message:
+            await interaction.edit_original_response(content=message)
+            return
+
+        settings = SettingDisplay("Room Settings")
+        settings.add("Owner", interaction.user.display_name)
+        settings.add("Name", autoroom_channel.name)
+        settings.add(
+            "Access",
+            self._get_autoroom_type(
+                autoroom_channel, interaction.guild.default_role
+            ).capitalize(),
+        )
+        settings.add("Bitrate", f"{autoroom_channel.bitrate // 1000}kbps")
+        settings.add(
+            "User Limit",
+            str(autoroom_channel.user_limit)
+            if autoroom_channel.user_limit
+            else "None",
+        )
+
+        allowed = []
+        denied = []
+        for target in autoroom_channel.overwrites:
+            if isinstance(target, discord.Role | discord.Member):
+                if self.check_if_member_or_role_allowed(autoroom_channel, target):
+                    allowed.append(target)
+                else:
+                    denied.append(target)
+        if allowed:
+            settings.add(
+                "Allowed",
+                ", ".join(
+                    target.display_name
+                    if isinstance(target, discord.Member)
+                    else target.name
+                    for target in allowed
+                ),
+            )
+        if denied:
+            settings.add(
+                "Denied",
+                ", ".join(
+                    target.display_name
+                    if isinstance(target, discord.Member)
+                    else target.name
+                    for target in denied
+                ),
+            )
+
+        await interaction.edit_original_response(
+            content=str(settings.display())[:1900]
+        )
 
     @staticmethod
     def _get_current_voice_channel(
