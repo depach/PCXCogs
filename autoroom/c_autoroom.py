@@ -65,6 +65,16 @@ class AutoRoomPanel(discord.ui.View):
     ) -> None:
         await self.cog._panel_show_settings(interaction)
 
+    @discord.ui.button(
+        label="Commands",
+        style=discord.ButtonStyle.secondary,
+        custom_id="autoroom:commands",
+    )
+    async def commands_button(
+        self, interaction: discord.Interaction, _button: discord.ui.Button
+    ) -> None:
+        await self.cog._panel_show_commands(interaction)
+
 
 class AutoRoomTargetView(discord.ui.View):
     """Ephemeral searchable user and role pickers for access changes."""
@@ -694,6 +704,29 @@ class AutoRoomCommands(MixinMeta, ABC):
         await interaction.edit_original_response(
             content=f"{action} {target.mention}.",
             view=None,
+        )
+
+    async def _panel_show_commands(self, interaction: discord.Interaction) -> None:
+        """Show room-management commands privately."""
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        _autoroom_channel, _autoroom_info, message = await self._get_panel_autoroom(
+            interaction
+        )
+        if message:
+            await interaction.edit_original_response(content=message)
+            return
+
+        await interaction.edit_original_response(
+            content=(
+                "**AutoRoom commands**\n"
+                "`.autoroom settings` - View room access and settings.\n"
+                "`.autoroom name <name>` - Rename the room.\n"
+                "`.autoroom bitrate <kbps>` - Change the bitrate.\n"
+                "`.autoroom users <limit>` - Set the user limit (0 removes it).\n"
+                "`.autoroom public` / `.autoroom locked` / `.autoroom private` - Change room access.\n"
+                "`.autoroom allow <member or role>` - Allow someone into the room.\n"
+                "`.autoroom deny <member or role>` - Deny someone from the room."
+            )
         )
 
     async def _panel_show_settings(self, interaction: discord.Interaction) -> None:
