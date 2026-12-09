@@ -24,6 +24,7 @@ class AutoRoomPanel(discord.ui.View):
     @discord.ui.select(
         custom_id="autoroom:access",
         placeholder="Change room access",
+        row=0,
         options=[
             discord.SelectOption(label="Public", value="allow"),
             discord.SelectOption(label="Locked", value="lock"),
@@ -39,6 +40,7 @@ class AutoRoomPanel(discord.ui.View):
         label="Allow",
         style=discord.ButtonStyle.success,
         custom_id="autoroom:allow",
+        row=1,
     )
     async def allow_button(
         self, interaction: discord.Interaction, _button: discord.ui.Button
@@ -49,6 +51,7 @@ class AutoRoomPanel(discord.ui.View):
         label="Deny",
         style=discord.ButtonStyle.danger,
         custom_id="autoroom:deny",
+        row=1,
     )
     async def deny_button(
         self, interaction: discord.Interaction, _button: discord.ui.Button
@@ -59,6 +62,7 @@ class AutoRoomPanel(discord.ui.View):
         label="Settings",
         style=discord.ButtonStyle.secondary,
         custom_id="autoroom:settings",
+        row=1,
     )
     async def settings_button(
         self, interaction: discord.Interaction, _button: discord.ui.Button
@@ -69,6 +73,7 @@ class AutoRoomPanel(discord.ui.View):
         label="Commands",
         style=discord.ButtonStyle.secondary,
         custom_id="autoroom:commands",
+        row=1,
     )
     async def commands_button(
         self, interaction: discord.Interaction, _button: discord.ui.Button
