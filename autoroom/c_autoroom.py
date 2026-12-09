@@ -14,8 +14,8 @@ from .pcx_lib import Perms, SettingDisplay, delete
 MAX_CHANNEL_NAME_LENGTH = 100
 
 
-class AutoRoomPanel(discord.ui.View):
-    """Persistent controls posted in owner-managed AutoRooms."""
+class AutoRoomModePanel(discord.ui.View):
+    """Persistent room-access control posted in owner-managed AutoRooms."""
 
     def __init__(self, cog: Any) -> None:
         super().__init__(timeout=None)
@@ -34,6 +34,14 @@ class AutoRoomPanel(discord.ui.View):
         self, interaction: discord.Interaction, select: discord.ui.Select
     ) -> None:
         await self.cog._panel_set_access(interaction, select.values[0])
+
+
+class AutoRoomSettingsPanel(discord.ui.View):
+    """Persistent additional controls posted in owner-managed AutoRooms."""
+
+    def __init__(self, cog: Any) -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
 
     @discord.ui.button(
         label="Allow",

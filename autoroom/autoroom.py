@@ -11,7 +11,11 @@ from redbot.core import Config, commands
 from redbot.core.bot import Red
 from redbot.core.utils.chat_formatting import humanize_timedelta
 
-from .c_autoroom import AutoRoomCommands, AutoRoomPanel
+from .c_autoroom import (
+    AutoRoomCommands,
+    AutoRoomModePanel,
+    AutoRoomSettingsPanel,
+)
 from .c_autoroomset import AutoRoomSetCommands, channel_name_template
 from .pcx_lib import Perms, SettingDisplay
 from .pcx_template import Template
@@ -106,7 +110,8 @@ class AutoRoom(
         """Set up the cog."""
         super().__init__()
         self.bot = bot
-        self.autoroom_panel = AutoRoomPanel(self)
+        self.autoroom_mode_panel = AutoRoomModePanel(self)
+        self.autoroom_settings_panel = AutoRoomSettingsPanel(self)
         self.config = Config.get_conf(
             self, identifier=1224364860, force_registration=True
         )
@@ -151,7 +156,8 @@ class AutoRoom(
     async def initialize(self) -> None:
         """Perform setup actions before loading cog."""
         await self._migrate_config()
-        self.bot.add_view(self.autoroom_panel)
+        self.bot.add_view(self.autoroom_mode_panel)
+        self.bot.add_view(self.autoroom_settings_panel)
         self.bot.loop.create_task(self._cleanup_autorooms())
 
     async def _migrate_config(self) -> None:
@@ -575,15 +581,14 @@ class AutoRoom(
             )
 
         room_chat = new_legacy_text_channel or new_voice_channel
-        with suppress(Exception):
-            await room_chat.send(
-                "AutoRoom controls are available below.",
-                view=(
-                    self.autoroom_panel
-                    if autoroom_source_config["room_type"] != "server"
-                    else None
-                ),
-            )
+        if autoroom_source_config["room_type"] != "server":
+            with suppress(Exception):
+                await room_chat.send("**Room Mode**", view=self.autoroom_mode_panel)
+            with suppress(Exception):
+                await room_chat.send(
+                    "**More Settings**",
+                    view=self.autoroom_settings_panel,
+                )
 
         # Send text chat hint if enabled
         if autoroom_source_config["text_channel_hint"]:
