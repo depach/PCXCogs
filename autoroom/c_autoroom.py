@@ -14,8 +14,8 @@ from .pcx_lib import Perms, SettingDisplay, delete
 MAX_CHANNEL_NAME_LENGTH = 100
 
 
-class AutoRoomPanel(discord.ui.View):
-    """Persistent controls posted in owner-managed AutoRooms."""
+class AutoRoomModePanel(discord.ui.View):
+    """Persistent room-access control posted in owner-managed AutoRooms."""
 
     def __init__(self, cog: Any) -> None:
         super().__init__(timeout=None)
@@ -24,7 +24,6 @@ class AutoRoomPanel(discord.ui.View):
     @discord.ui.select(
         custom_id="autoroom:access",
         placeholder="Change room access",
-        row=0,
         options=[
             discord.SelectOption(label="Public", value="allow"),
             discord.SelectOption(label="Locked", value="lock"),
@@ -36,11 +35,18 @@ class AutoRoomPanel(discord.ui.View):
     ) -> None:
         await self.cog._panel_set_access(interaction, select.values[0])
 
+
+class AutoRoomSettingsPanel(discord.ui.View):
+    """Persistent additional controls posted in owner-managed AutoRooms."""
+
+    def __init__(self, cog: Any) -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+
     @discord.ui.button(
         label="Allow",
         style=discord.ButtonStyle.success,
         custom_id="autoroom:allow",
-        row=1,
     )
     async def allow_button(
         self, interaction: discord.Interaction, _button: discord.ui.Button
@@ -51,7 +57,6 @@ class AutoRoomPanel(discord.ui.View):
         label="Deny",
         style=discord.ButtonStyle.danger,
         custom_id="autoroom:deny",
-        row=1,
     )
     async def deny_button(
         self, interaction: discord.Interaction, _button: discord.ui.Button
@@ -62,7 +67,6 @@ class AutoRoomPanel(discord.ui.View):
         label="Settings",
         style=discord.ButtonStyle.secondary,
         custom_id="autoroom:settings",
-        row=1,
     )
     async def settings_button(
         self, interaction: discord.Interaction, _button: discord.ui.Button
@@ -73,7 +77,6 @@ class AutoRoomPanel(discord.ui.View):
         label="Commands",
         style=discord.ButtonStyle.secondary,
         custom_id="autoroom:commands",
-        row=1,
     )
     async def commands_button(
         self, interaction: discord.Interaction, _button: discord.ui.Button
