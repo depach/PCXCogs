@@ -68,6 +68,11 @@ class HolidayHuntPanel(discord.ui.View):
         )
         await interaction.followup.send(message, ephemeral=True)
 
+    @staticmethod
+    def selected_channel_ids(interaction: discord.Interaction):
+        # The submitted IDs are present even when Discord omits a resolved channel.
+        return list(dict.fromkeys(int(value) for value in (interaction.data or {}).get('values', [])))
+
     @discord.ui.select(
         cls=discord.ui.ChannelSelect,
         placeholder='Add drop channels',
@@ -75,11 +80,15 @@ class HolidayHuntPanel(discord.ui.View):
         max_values=25,
         row=0,
     )
-    async def add_channels(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
-        channel_ids = [channel.id for channel in select.values]
+    async def add_channels(self, interaction: discord.Interaction, _select: discord.ui.ChannelSelect):
+        channel_ids = self.selected_channel_ids(interaction)
+        if not channel_ids:
+            await interaction.response.send_message('Select at least one channel to add.', ephemeral=True)
+            return
         await interaction.response.defer()
-        added = []
+        candidates = []
         unavailable = []
+        missing_permissions = []
         guild = interaction.guild
         for channel_id in channel_ids:
             try:
@@ -87,16 +96,30 @@ class HolidayHuntPanel(discord.ui.View):
             except (discord.HTTPException, discord.InvalidData):
                 unavailable.append(channel_id)
                 continue
-            if self.cog.can_drop_in(channel, guild.me):
-                added.append(channel_id)
-            else:
+            if not isinstance(channel, discord.abc.Messageable):
                 unavailable.append(channel_id)
-        count = await self.cog.add_drop_channels(guild, added)
-        message = f'Added {count} drop channel(s).'
+            elif self.cog.can_drop_in(channel, guild.me):
+                candidates.append(channel_id)
+            else:
+                missing_permissions.append(channel_id)
+        added = set(await self.cog.add_drop_channels(guild, candidates))
+        messages = []
+        if added:
+            mentions = ', '.join(f'<#{channel_id}>' for channel_id in candidates if channel_id in added)
+            messages.append(f'Added to the drop list: {mentions}.')
+        if len(added) < len(candidates):
+            mentions = ', '.join(f'<#{channel_id}>' for channel_id in candidates if channel_id not in added)
+            messages.append(f'Already on the drop list: {mentions}.')
         if unavailable:
             mentions = ', '.join(f'<#{channel_id}>' for channel_id in unavailable)
-            message += f' Could not post gifts in {mentions}.'
-        await self.refresh(interaction, message)
+            messages.append(f'I could not access these channels: {mentions}.')
+        if missing_permissions:
+            mentions = ', '.join(f'<#{channel_id}>' for channel_id in missing_permissions)
+            messages.append(
+                f'I need permission to view and send messages in {mentions}, plus Embed Links '
+                'and Attach Files if gift artwork is configured.'
+            )
+        await self.refresh(interaction, '\n'.join(messages))
 
     @discord.ui.select(
         cls=discord.ui.ChannelSelect,
@@ -105,11 +128,14 @@ class HolidayHuntPanel(discord.ui.View):
         max_values=25,
         row=1,
     )
-    async def remove_channels(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
-        channel_ids = {channel.id for channel in select.values}
+    async def remove_channels(self, interaction: discord.Interaction, _select: discord.ui.ChannelSelect):
+        channel_ids = set(self.selected_channel_ids(interaction))
+        if not channel_ids:
+            await interaction.response.send_message('Select at least one channel to remove.', ephemeral=True)
+            return
         await interaction.response.defer()
         count, stopped = await self.cog.remove_drop_channels(interaction.guild, channel_ids)
-        message = f'Removed {count} drop channel(s).'
+        message = f'Removed {count} drop channel(s).' if count else 'None of those channels are on the drop list.'
         if stopped:
             message += ' Automatic drops are now off.'
         await self.refresh(interaction, message)
@@ -440,7 +466,7 @@ class HolidayHunt(commands.Cog):
             if added:
                 settings['channels'] = [*existing, *added]
                 settings['channel'] = 0
-        return len(added)
+        return added
 
     @holiday.command(name='removechannel')
     @commands.admin_or_permissions(administrator=True)
