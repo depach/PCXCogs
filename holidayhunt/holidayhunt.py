@@ -291,13 +291,13 @@ class Gift(discord.ui.View):
         async with self.claim_lock:
             if self.claimed:
                 return
-            for item in self.children:
-                item.disabled = True
             if self.message:
                 try:
-                    await self.message.edit(embed=discord.Embed(title='❄️ Too late!', description=f'Santa took back the {self.name}.'), view=self, attachments=[])
-                except discord.HTTPException:
+                    await self.message.delete()
+                except discord.NotFound:
                     pass
+                except discord.HTTPException:
+                    log.warning('Could not delete expired gift message %s.', self.message.id, exc_info=True)
 
 class HolidayHunt(commands.Cog):
     """Christmas gift hunt for The Gayborhood."""
