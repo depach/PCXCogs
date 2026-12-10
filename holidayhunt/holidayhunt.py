@@ -352,7 +352,7 @@ class HolidayHunt(commands.Cog):
         emoji = self.resolve_gift_emoji(channel.guild, settings['gift_emoji']) or DEFAULT_GIFT_EMOJI
         self.views = {v for v in self.views if not v.is_finished()}
         view = Gift(self, name, emoji)
-        embed = discord.Embed(title=f'{emoji} Santa dropped a gift · {name}', description='Oh deer! Be the first to unwrap it!', color=0xB22222)
+        embed = discord.Embed(title=f'{emoji} Santa dropped a {name}!', description='Oh deer! Be the first to unwrap it!', color=0xB22222)
         embed.set_footer(text='Ho Ho Homo • The Gayborhood')
         file = self.art(embed, 'gift_drop.gif')
         kwargs = {'file':file} if file else {}
