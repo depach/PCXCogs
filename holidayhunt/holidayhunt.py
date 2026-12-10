@@ -1,46 +1,78 @@
 import asyncio
+import logging
 import random
 from pathlib import Path
 import discord
 from redbot.core import commands, Config
 
 ASSETS = Path(__file__).parent / 'assets'
+log = logging.getLogger(__name__)
 GIFTS = [('Common',10,60), ('Rare',25,25), ('Epic',50,12), ('Legendary',100,3)]
 
 class Gift(discord.ui.View):
-    def __init__(self, cog, guild):
+    def __init__(self, cog):
         super().__init__(timeout=60)
-        self.cog, self.guild = cog, guild
+        self.cog = cog
         self.claimed = False
+        self.claim_lock = asyncio.Lock()
         self.message = None
 
     @discord.ui.button(label='Unwrap Present', emoji='🎁', style=discord.ButtonStyle.green)
     async def claim(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.claimed or self.is_finished():
-            await interaction.response.send_message('This gift is no longer available.', ephemeral=True)
+        if self.claim_lock.locked() or self.is_finished():
+            await interaction.response.send_message(
+                'This gift is already being unwrapped or is no longer available.',
+                ephemeral=True,
+            )
             return
+        async with self.claim_lock:
+            await self.award(interaction, button)
+
+    async def award(self, interaction: discord.Interaction, button: discord.ui.Button):
+        try:
+            await interaction.response.defer()
+        except discord.HTTPException:
+            log.warning('Could not acknowledge gift claim on message %s.', interaction.message.id, exc_info=True)
+            return
+
+        rarity, points, _ = random.choices(GIFTS, weights=[g[2] for g in GIFTS])[0]
+        try:
+            async with self.cog.config.member(interaction.user).score() as score:
+                score['points'] += points
+                score['gifts'] += 1
+        except Exception:
+            log.exception('Could not save gift claim on message %s.', interaction.message.id)
+            await interaction.followup.send(
+                'Your score could not be saved. Try again if the gift is still available.',
+                ephemeral=True,
+            )
+            return
+
         self.claimed = True
         self.stop()
+        self.cog.views.discard(self)
         button.disabled = True
         button.label = 'Present Claimed'
-        rarity, points, _ = random.choices(GIFTS, weights=[g[2] for g in GIFTS])[0]
-        await interaction.response.defer()
-        async with self.cog.config.member(interaction.user).score() as score:
-            score['points'] += points
-            score['gifts'] += 1
         embed = discord.Embed(title=f'🎅 {rarity} present!', description=f'{interaction.user.mention} earned **{points} Christmas points!**', color=0x228B22)
-        file = self.cog.art(embed, f'gift_{rarity.lower()}.png')
-        await interaction.edit_original_response(embed=embed, view=self, attachments=[file] if file else [])
+        try:
+            file = self.cog.art(embed, f'gift_{rarity.lower()}.png')
+            await interaction.edit_original_response(embed=embed, view=self, attachments=[file] if file else [])
+        except (discord.HTTPException, OSError):
+            log.warning('Could not update claimed gift on message %s.', interaction.message.id, exc_info=True)
+            await interaction.followup.send(f'You earned **{points} Christmas points!**', ephemeral=True)
 
     async def on_timeout(self):
-        for item in self.children:
-            item.disabled = True
-        if self.message:
-            try:
-                await self.message.edit(embed=discord.Embed(title='❄️ Too late!', description='Santa took the present back.'), view=self, attachments=[])
-            except discord.HTTPException:
-                pass
         self.cog.views.discard(self)
+        async with self.claim_lock:
+            if self.claimed:
+                return
+            for item in self.children:
+                item.disabled = True
+            if self.message:
+                try:
+                    await self.message.edit(embed=discord.Embed(title='❄️ Too late!', description='Santa took the present back.'), view=self, attachments=[])
+                except discord.HTTPException:
+                    pass
 
 class HolidayHunt(commands.Cog):
     """Christmas gift hunt for The Gayborhood."""
@@ -59,6 +91,14 @@ class HolidayHunt(commands.Cog):
             task.cancel()
         for view in self.views:
             view.stop()
+
+    async def red_delete_data_for_user(self, *, requester: str, user_id: int) -> None:
+        """Remove the user's saved gift scores from all guilds."""
+        for guild_id, members in (await self.config.all_members()).items():
+            if user_id in members:
+                member = self.config.member_from_ids(guild_id, user_id)
+                async with member.score.get_lock():
+                    await member.clear()
 
     async def resume(self):
         await self.bot.wait_until_ready()
@@ -80,7 +120,7 @@ class HolidayHunt(commands.Cog):
 
     async def drop(self, channel):
         self.views = {v for v in self.views if not v.is_finished()}
-        view = Gift(self, channel.guild)
+        view = Gift(self)
         embed = discord.Embed(title='🎁 Santa dropped a present!', description='Oh deer! Be the first to unwrap it!', color=0xB22222)
         embed.set_footer(text='Ho Ho Homo • The Gayborhood')
         file = self.art(embed, 'gift_drop.gif')
@@ -94,12 +134,17 @@ class HolidayHunt(commands.Cog):
             await asyncio.sleep(random.randint(settings['minimum'], settings['maximum']))
             if not await self.config.guild(guild).enabled():
                 return
-            channel = guild.get_channel(settings['channel'])
-            if channel:
-                try:
-                    await self.drop(channel)
-                except discord.HTTPException:
-                    pass
+            channel_id = settings['channel']
+            try:
+                channel = guild.get_channel_or_thread(channel_id)
+                if channel is None and channel_id:
+                    channel = await guild.fetch_channel(channel_id)
+                if not isinstance(channel, discord.abc.Messageable):
+                    log.warning('Holiday gift channel %s is unavailable in guild %s.', channel_id, guild.id)
+                    continue
+                await self.drop(channel)
+            except (discord.HTTPException, discord.InvalidData, OSError):
+                log.warning('Could not drop a holiday gift in channel %s (guild %s).', channel_id, guild.id, exc_info=True)
 
     @commands.group(name='holiday', invoke_without_command=True)
     @commands.guild_only()
@@ -110,6 +155,21 @@ class HolidayHunt(commands.Cog):
     @holiday.command(name='start')
     @commands.admin_or_permissions(administrator=True)
     async def start(self, ctx):
+        permissions = ctx.channel.permissions_for(ctx.me)
+        can_send = (
+            permissions.send_messages_in_threads
+            if isinstance(ctx.channel, discord.Thread)
+            else permissions.send_messages
+        )
+        if (
+            not isinstance(ctx.channel, discord.abc.Messageable)
+            or not permissions.view_channel
+            or not can_send
+            or not permissions.embed_links
+            or ((ASSETS / 'gift_drop.gif').is_file() and not permissions.attach_files)
+        ):
+            await ctx.send('I need permission to view this channel and send gift embeds and any configured artwork here.')
+            return
         await self.config.guild(ctx.guild).channel.set(ctx.channel.id)
         await self.config.guild(ctx.guild).enabled.set(True)
         old = self.tasks.pop(ctx.guild.id, None)
