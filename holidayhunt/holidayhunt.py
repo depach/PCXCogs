@@ -10,6 +10,155 @@ from redbot.core.utils.chat_formatting import pagify
 ASSETS = Path(__file__).parent / 'assets'
 log = logging.getLogger(__name__)
 GIFTS = [('Common',10,60), ('Rare',25,25), ('Epic',50,12), ('Legendary',100,3)]
+DROP_CHANNEL_TYPES = [
+    discord.ChannelType.text,
+    discord.ChannelType.news,
+    discord.ChannelType.public_thread,
+    discord.ChannelType.private_thread,
+    discord.ChannelType.news_thread,
+]
+
+
+class HolidayHuntPanel(discord.ui.View):
+    """Interactive server settings for automatic gift drops."""
+
+    def __init__(self, cog):
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.message = None
+
+    async def on_timeout(self):
+        self.cog.views.discard(self)
+        if self.message:
+            try:
+                await self.message.edit(view=None)
+            except discord.HTTPException:
+                pass
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        guild = interaction.guild
+        user = interaction.user
+        if (
+            not self.is_finished()
+            and guild is not None
+            and isinstance(user, discord.Member)
+            and not await self.cog.bot.cog_disabled_in_guild(self.cog, guild)
+            and (
+                user.guild_permissions.administrator
+                or await self.cog.bot.is_owner(user)
+                or await self.cog.bot.is_admin(user)
+            )
+        ):
+            return True
+        await interaction.response.send_message(
+            'This panel is available to server admins while HolidayHunt is enabled and the panel is open.',
+            ephemeral=True,
+        )
+        return False
+
+    async def refresh(self, interaction: discord.Interaction, message: str):
+        settings = await self.cog.config.guild(interaction.guild).all()
+        await interaction.edit_original_response(content=self.cog.settings_text(settings))
+        await interaction.followup.send(message, ephemeral=True)
+
+    @discord.ui.select(
+        cls=discord.ui.ChannelSelect,
+        placeholder='Add drop channels',
+        channel_types=DROP_CHANNEL_TYPES,
+        max_values=25,
+        row=0,
+    )
+    async def add_channels(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
+        channel_ids = [channel.id for channel in select.values]
+        await interaction.response.defer()
+        added = []
+        unavailable = []
+        guild = interaction.guild
+        for channel_id in channel_ids:
+            try:
+                channel = await self.cog.resolve_drop_channel(guild, channel_id)
+            except (discord.HTTPException, discord.InvalidData):
+                unavailable.append(channel_id)
+                continue
+            if self.cog.can_drop_in(channel, guild.me):
+                added.append(channel_id)
+            else:
+                unavailable.append(channel_id)
+        count = await self.cog.add_drop_channels(guild, added)
+        message = f'Added {count} drop channel(s).'
+        if unavailable:
+            mentions = ', '.join(f'<#{channel_id}>' for channel_id in unavailable)
+            message += f' Could not post gifts in {mentions}.'
+        await self.refresh(interaction, message)
+
+    @discord.ui.select(
+        cls=discord.ui.ChannelSelect,
+        placeholder='Remove drop channels',
+        channel_types=DROP_CHANNEL_TYPES,
+        max_values=25,
+        row=1,
+    )
+    async def remove_channels(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
+        channel_ids = {channel.id for channel in select.values}
+        await interaction.response.defer()
+        count, stopped = await self.cog.remove_drop_channels(interaction.guild, channel_ids)
+        message = f'Removed {count} drop channel(s).'
+        if stopped:
+            message += ' Automatic drops are now off.'
+        await self.refresh(interaction, message)
+
+    @discord.ui.button(label='Start', style=discord.ButtonStyle.success, row=2)
+    async def start(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        started = await self.cog.start_drops(interaction.guild)
+        await self.refresh(interaction, 'Automatic drops are on.' if started else 'Add a drop channel first.')
+
+    @discord.ui.button(label='Stop', style=discord.ButtonStyle.danger, row=2)
+    async def stop_drops(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        await self.cog.stop_drops(interaction.guild)
+        await self.refresh(interaction, 'Automatic drops are off. Existing gifts can still be claimed until expiry.')
+
+    @discord.ui.button(label='Interval', style=discord.ButtonStyle.secondary, row=2)
+    async def interval(self, interaction: discord.Interaction, button: discord.ui.Button):
+        settings = await self.cog.config.guild(interaction.guild).all()
+        await interaction.response.send_modal(HolidayHuntInterval(self, settings))
+
+    @discord.ui.button(label='Refresh', style=discord.ButtonStyle.secondary, row=2)
+    async def reload_settings(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        settings = await self.cog.config.guild(interaction.guild).all()
+        await interaction.edit_original_response(content=self.cog.settings_text(settings))
+
+
+class HolidayHuntInterval(discord.ui.Modal, title='Gift drop interval'):
+    def __init__(self, panel, settings):
+        super().__init__(timeout=300)
+        self.panel = panel
+        self.minimum = discord.ui.TextInput(
+            label='Minimum seconds', default=str(settings['minimum']), max_length=5
+        )
+        self.maximum = discord.ui.TextInput(
+            label='Maximum seconds', default=str(settings['maximum']), max_length=5
+        )
+        self.add_item(self.minimum)
+        self.add_item(self.maximum)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await self.panel.interaction_check(interaction)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            minimum, maximum = int(self.minimum.value), int(self.maximum.value)
+        except ValueError:
+            await interaction.response.send_message('Enter whole numbers for both intervals.', ephemeral=True)
+            return
+        if not self.panel.cog.valid_interval(minimum, maximum):
+            await interaction.response.send_message('Use 60 <= minimum <= maximum <= 86400 seconds.', ephemeral=True)
+            return
+        await interaction.response.defer()
+        await self.panel.cog.set_interval(interaction.guild, minimum, maximum)
+        await self.panel.refresh(interaction, 'Interval updated for the next scheduling cycle.')
 
 class Gift(discord.ui.View):
     def __init__(self, cog):
@@ -142,9 +291,7 @@ class HolidayHunt(commands.Cog):
             random.shuffle(channel_ids)
             for channel_id in channel_ids:
                 try:
-                    channel = guild.get_channel_or_thread(channel_id)
-                    if channel is None:
-                        channel = await guild.fetch_channel(channel_id)
+                    channel = await self.resolve_drop_channel(guild, channel_id)
                     if not isinstance(channel, discord.abc.Messageable):
                         log.warning('Holiday gift channel %s is unavailable in guild %s.', channel_id, guild.id)
                         continue
@@ -152,6 +299,10 @@ class HolidayHunt(commands.Cog):
                     break
                 except (discord.HTTPException, discord.InvalidData, OSError):
                     log.warning('Could not drop a holiday gift in channel %s (guild %s).', channel_id, guild.id, exc_info=True)
+
+    @staticmethod
+    async def resolve_drop_channel(guild, channel_id):
+        return guild.get_channel_or_thread(channel_id) or await guild.fetch_channel(channel_id)
 
     @staticmethod
     def drop_channel_ids(settings):
@@ -188,15 +339,19 @@ class HolidayHunt(commands.Cog):
         if not self.can_drop_in(channel, ctx.me):
             await ctx.send(f'I need permission to view {channel.mention} and send gift embeds and any configured artwork there.')
             return
-        async with self.config.guild(ctx.guild).all() as settings:
-            channel_ids = self.drop_channel_ids(settings)
-            if channel.id in channel_ids:
-                message = f'{channel.mention} is already a drop channel.'
-            else:
-                settings['channels'] = [*channel_ids, channel.id]
+        if await self.add_drop_channels(ctx.guild, [channel.id]):
+            await ctx.send(f'Added {channel.mention} to the automatic drop list.')
+        else:
+            await ctx.send(f'{channel.mention} is already a drop channel.')
+
+    async def add_drop_channels(self, guild, channel_ids):
+        async with self.config.guild(guild).all() as settings:
+            existing = self.drop_channel_ids(settings)
+            added = [channel_id for channel_id in dict.fromkeys(channel_ids) if channel_id not in existing]
+            if added:
+                settings['channels'] = [*existing, *added]
                 settings['channel'] = 0
-                message = f'Added {channel.mention} to the automatic drop list.'
-        await ctx.send(message)
+        return len(added)
 
     @holiday.command(name='removechannel')
     @commands.admin_or_permissions(administrator=True)
@@ -207,52 +362,84 @@ class HolidayHunt(commands.Cog):
             await ctx.send('Provide a channel mention or channel ID.')
             return
         channel_id = int(match[1] or match[2])
-        async with self.config.guild(ctx.guild).all() as settings:
-            channel_ids = self.drop_channel_ids(settings)
-            if channel_id not in channel_ids:
-                message = 'That channel is not on the automatic drop list.'
-            else:
-                channel_ids.remove(channel_id)
-                settings['channels'] = channel_ids
-                settings['channel'] = 0
-                message = f'Removed <#{channel_id}> from the automatic drop list.'
-                if not channel_ids:
-                    settings['enabled'] = False
-                    message += ' Automatic drops are now off.'
-        if not settings['enabled']:
-            self.cancel_loop(ctx.guild)
+        count, stopped = await self.remove_drop_channels(ctx.guild, {channel_id})
+        if count:
+            message = f'Removed <#{channel_id}> from the automatic drop list.'
+            if stopped:
+                message += ' Automatic drops are now off.'
+        else:
+            message = 'That channel is not on the automatic drop list.'
         await ctx.send(message)
+
+    async def remove_drop_channels(self, guild, to_remove):
+        async with self.config.guild(guild).all() as settings:
+            channel_ids = self.drop_channel_ids(settings)
+            remaining = [channel_id for channel_id in channel_ids if channel_id not in to_remove]
+            removed = len(channel_ids) - len(remaining)
+            stopped = bool(removed and not remaining)
+            if removed:
+                settings['channels'] = remaining
+                settings['channel'] = 0
+            if stopped:
+                settings['enabled'] = False
+        if stopped:
+            self.cancel_loop(guild)
+        return removed, stopped
+
+    @holiday.command(name='panel', aliases=['settingspanel'])
+    @commands.admin_or_permissions(administrator=True)
+    async def panel(self, ctx):
+        """Open the interactive settings panel for HolidayHunt."""
+        settings = await self.config.guild(ctx.guild).all()
+        view = HolidayHuntPanel(self)
+        self.views = {active for active in self.views if not active.is_finished()}
+        self.views.add(view)
+        try:
+            view.message = await ctx.send(self.settings_text(settings), view=view)
+        except discord.HTTPException:
+            view.stop()
+            self.views.discard(view)
+            raise
 
     @holiday.command(name='settings', aliases=['channels'])
     @commands.admin_or_permissions(administrator=True)
     async def show_settings(self, ctx):
         """Show automatic drop channels, status, and interval."""
         settings = await self.config.guild(ctx.guild).all()
+        for page in pagify(self.settings_text(settings, channel_limit=None)):
+            await ctx.send(page)
+
+    def settings_text(self, settings, *, channel_limit=30):
         status = 'on' if settings['enabled'] else 'off'
+        channel_ids = self.drop_channel_ids(settings)
         channels = '\n'.join(
-            f'- <#{channel_id}> (`{channel_id}`)' for channel_id in self.drop_channel_ids(settings)
+            f'- <#{channel_id}> (`{channel_id}`)' for channel_id in channel_ids[:channel_limit]
         ) or 'No drop channels configured.'
-        message = (
+        if channel_limit is not None and len(channel_ids) > channel_limit:
+            channels += f'\n…and {len(channel_ids) - channel_limit} more. Use `holiday settings` for the full list.'
+        return (
+            '**HolidayHunt settings**\n'
             f'Automatic drops are **{status}**. '
             f'The interval is **{settings["minimum"]}–{settings["maximum"]} seconds**.\n\n'
             f'**Drop channels**\n{channels}'
         )
-        for page in pagify(message):
-            await ctx.send(page)
 
     @holiday.command(name='start')
     @commands.admin_or_permissions(administrator=True)
     async def start(self, ctx):
         """Start automatic gifts using the configured channel list."""
-        async with self.config.guild(ctx.guild).all() as settings:
-            channel_ids = self.drop_channel_ids(settings)
-            if channel_ids:
-                settings['enabled'] = True
-        if not channel_ids:
+        if not await self.start_drops(ctx.guild):
             await ctx.send(f'Add a drop channel first with `{ctx.clean_prefix}holiday addchannel #channel`.')
             return
-        self.launch(ctx.guild)
         await ctx.send('🎅 Ho Ho Homo is officially underway!')
+
+    async def start_drops(self, guild):
+        async with self.config.guild(guild).all() as settings:
+            if not self.drop_channel_ids(settings):
+                return False
+            settings['enabled'] = True
+        self.launch(guild)
+        return True
 
     def cancel_loop(self, guild):
         task = self.tasks.pop(guild.id, None)
@@ -263,10 +450,13 @@ class HolidayHunt(commands.Cog):
     @commands.admin_or_permissions(administrator=True)
     async def stop(self, ctx):
         """Stop automatic gifts in all configured channels."""
-        async with self.config.guild(ctx.guild).all() as settings:
-            settings['enabled'] = False
-        self.cancel_loop(ctx.guild)
+        await self.stop_drops(ctx.guild)
         await ctx.send('Automatic gift drops stopped. Existing gifts may still be claimed until expiry.')
+
+    async def stop_drops(self, guild):
+        async with self.config.guild(guild).all() as settings:
+            settings['enabled'] = False
+        self.cancel_loop(guild)
 
     @holiday.command(name='drop')
     @commands.admin_or_permissions(administrator=True)
@@ -282,12 +472,19 @@ class HolidayHunt(commands.Cog):
     @commands.admin_or_permissions(administrator=True)
     async def interval(self, ctx, minimum: int, maximum: int):
         """Set minimum and maximum drop interval in seconds."""
-        if not 60 <= minimum <= maximum <= 86400:
+        if not self.valid_interval(minimum, maximum):
             await ctx.send('Use 60 <= minimum <= maximum <= 86400 seconds.')
             return
-        async with self.config.guild(ctx.guild).all() as settings:
-            settings['minimum'], settings['maximum'] = minimum, maximum
+        await self.set_interval(ctx.guild, minimum, maximum)
         await ctx.send('Interval updated for the next scheduling cycle.')
+
+    @staticmethod
+    def valid_interval(minimum, maximum):
+        return 60 <= minimum <= maximum <= 86400
+
+    async def set_interval(self, guild, minimum, maximum):
+        async with self.config.guild(guild).all() as settings:
+            settings['minimum'], settings['maximum'] = minimum, maximum
 
     @holiday.command(name='points')
     async def points(self, ctx):
