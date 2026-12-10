@@ -2,6 +2,7 @@ import asyncio
 import logging
 import random
 import re
+import unicodedata
 from pathlib import Path
 import discord
 from redbot.core import commands, Config
@@ -10,6 +11,10 @@ from redbot.core.utils.chat_formatting import pagify
 ASSETS = Path(__file__).parent / 'assets'
 log = logging.getLogger(__name__)
 GIFTS = [('Common',10,60), ('Rare',25,25), ('Epic',50,12), ('Legendary',100,3)]
+DEFAULT_GIFT_NAME = 'Present'
+DEFAULT_GIFT_EMOJI = '🎁'
+GIFT_NAME_LIMIT = 50
+GIFT_EMOJI_LIMIT = 64
 DROP_CHANNEL_TYPES = [
     discord.ChannelType.text,
     discord.ChannelType.news,
@@ -58,7 +63,9 @@ class HolidayHuntPanel(discord.ui.View):
 
     async def refresh(self, interaction: discord.Interaction, message: str):
         settings = await self.cog.config.guild(interaction.guild).all()
-        await interaction.edit_original_response(content=self.cog.settings_text(settings))
+        await interaction.edit_original_response(
+            content=self.cog.settings_text(settings), allowed_mentions=discord.AllowedMentions.none()
+        )
         await interaction.followup.send(message, ephemeral=True)
 
     @discord.ui.select(
@@ -124,11 +131,18 @@ class HolidayHuntPanel(discord.ui.View):
         settings = await self.cog.config.guild(interaction.guild).all()
         await interaction.response.send_modal(HolidayHuntInterval(self, settings))
 
+    @discord.ui.button(label='Gift Appearance', style=discord.ButtonStyle.secondary, row=2)
+    async def appearance(self, interaction: discord.Interaction, button: discord.ui.Button):
+        settings = await self.cog.config.guild(interaction.guild).all()
+        await interaction.response.send_modal(HolidayHuntAppearance(self, settings))
+
     @discord.ui.button(label='Refresh', style=discord.ButtonStyle.secondary, row=2)
     async def reload_settings(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         settings = await self.cog.config.guild(interaction.guild).all()
-        await interaction.edit_original_response(content=self.cog.settings_text(settings))
+        await interaction.edit_original_response(
+            content=self.cog.settings_text(settings), allowed_mentions=discord.AllowedMentions.none()
+        )
 
 
 class HolidayHuntInterval(discord.ui.Modal, title='Gift drop interval'):
@@ -160,15 +174,49 @@ class HolidayHuntInterval(discord.ui.Modal, title='Gift drop interval'):
         await self.panel.cog.set_interval(interaction.guild, minimum, maximum)
         await self.panel.refresh(interaction, 'Interval updated for the next scheduling cycle.')
 
+
+class HolidayHuntAppearance(discord.ui.Modal, title='Gift appearance'):
+    def __init__(self, panel, settings):
+        super().__init__(timeout=300)
+        self.panel = panel
+        self.gift_name = discord.ui.TextInput(
+            label='Gift name', default=settings['gift_name'], max_length=GIFT_NAME_LIMIT,
+            placeholder=f'Leave blank for {DEFAULT_GIFT_NAME}', required=False,
+        )
+        self.emoji = discord.ui.TextInput(
+            label='Gift emoji', default=settings['gift_emoji'], max_length=GIFT_EMOJI_LIMIT,
+            placeholder=f'Leave blank for {DEFAULT_GIFT_EMOJI}', required=False,
+        )
+        self.add_item(self.gift_name)
+        self.add_item(self.emoji)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await self.panel.interaction_check(interaction)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        error = await self.panel.cog.set_appearance(
+            interaction.guild, self.gift_name.value, self.emoji.value
+        )
+        await self.panel.refresh(interaction, error or 'Gift appearance updated for new drops.')
+
+
 class Gift(discord.ui.View):
-    def __init__(self, cog):
+    def __init__(self, cog, name, emoji):
         super().__init__(timeout=60)
         self.cog = cog
+        self.name = name
+        self.emoji_text = str(emoji)
+        # Unicode can go directly in the label. Custom emoji need the emoji field.
+        self.label_prefix = f'{emoji} ' if isinstance(emoji, str) else ''
+        self.claim.label = f'{self.label_prefix}Unwrap {name}'
+        if not isinstance(emoji, str):
+            self.claim.emoji = emoji
         self.claimed = False
         self.claim_lock = asyncio.Lock()
         self.message = None
 
-    @discord.ui.button(label='Unwrap Present', emoji='🎁', style=discord.ButtonStyle.green)
+    @discord.ui.button(label='Unwrap Present', style=discord.ButtonStyle.green)
     async def claim(self, interaction: discord.Interaction, button: discord.ui.Button):
         if self.claim_lock.locked() or self.is_finished():
             await interaction.response.send_message(
@@ -203,8 +251,8 @@ class Gift(discord.ui.View):
         self.stop()
         self.cog.views.discard(self)
         button.disabled = True
-        button.label = 'Present Claimed'
-        embed = discord.Embed(title=f'🎅 {rarity} present!', description=f'{interaction.user.mention} earned **{points} Christmas points!**', color=0x228B22)
+        button.label = f'{self.label_prefix}{self.name} Claimed'
+        embed = discord.Embed(title=f'{self.emoji_text} {rarity} {self.name}!', description=f'{interaction.user.mention} earned **{points} Christmas points!**', color=0x228B22)
         try:
             file = self.cog.art(embed, f'gift_{rarity.lower()}.png')
             await interaction.edit_original_response(embed=embed, view=self, attachments=[file] if file else [])
@@ -221,7 +269,7 @@ class Gift(discord.ui.View):
                 item.disabled = True
             if self.message:
                 try:
-                    await self.message.edit(embed=discord.Embed(title='❄️ Too late!', description='Santa took the present back.'), view=self, attachments=[])
+                    await self.message.edit(embed=discord.Embed(title='❄️ Too late!', description=f'Santa took back the {self.name}.'), view=self, attachments=[])
                 except discord.HTTPException:
                     pass
 
@@ -230,7 +278,10 @@ class HolidayHunt(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.config = Config.get_conf(self, identifier=763920184651, force_registration=True)
-        self.config.register_guild(channel=0, channels=[], enabled=False, minimum=300, maximum=900)
+        self.config.register_guild(
+            channel=0, channels=[], enabled=False, minimum=300, maximum=900,
+            gift_name=DEFAULT_GIFT_NAME, gift_emoji=DEFAULT_GIFT_EMOJI,
+        )
         self.config.register_member(score={'points':0, 'gifts':0})
         self.tasks = {}
         self.views = set()
@@ -270,14 +321,52 @@ class HolidayHunt(commands.Cog):
         return None
 
     async def drop(self, channel):
+        settings = await self.config.guild(channel.guild).all()
+        name = settings['gift_name']
+        emoji = self.resolve_gift_emoji(channel.guild, settings['gift_emoji']) or DEFAULT_GIFT_EMOJI
         self.views = {v for v in self.views if not v.is_finished()}
-        view = Gift(self)
-        embed = discord.Embed(title='🎁 Santa dropped a present!', description='Oh deer! Be the first to unwrap it!', color=0xB22222)
+        view = Gift(self, name, emoji)
+        embed = discord.Embed(title=f'{emoji} Santa dropped a gift · {name}', description='Oh deer! Be the first to unwrap it!', color=0xB22222)
         embed.set_footer(text='Ho Ho Homo • The Gayborhood')
         file = self.art(embed, 'gift_drop.gif')
         kwargs = {'file':file} if file else {}
         view.message = await channel.send(embed=embed, view=view, **kwargs)
         self.views.add(view)
+
+    @staticmethod
+    def resolve_gift_emoji(guild, value):
+        emoji = discord.PartialEmoji.from_str(value)
+        if emoji.id is not None:
+            available = discord.utils.get(guild.emojis, id=emoji.id)
+            return available if available is not None and available.is_usable() else None
+        # Keep Unicode short enough for a button label and accept joined emoji,
+        # flags, skin tones, and keycaps alongside ordinary emoji symbols.
+        if not 1 <= len(value.encode('utf-16-le')) // 2 <= 20:
+            return None
+        if re.fullmatch(r'[#*0-9]\ufe0f?\u20e3', value):
+            return value
+        categories = [unicodedata.category(char) for char in value]
+        if categories[0] == 'So' and all(
+            category in {'So', 'Sk'}
+            or char in '\ufe0f\ufe0e\u200d'
+            or '\U000e0020' <= char <= '\U000e007f'
+            for char, category in zip(value, categories)
+        ):
+            return value
+        return None
+
+    async def set_appearance(self, guild, name, emoji):
+        name = name.strip() or DEFAULT_GIFT_NAME
+        emoji = emoji.strip() or DEFAULT_GIFT_EMOJI
+        if not name.isprintable() or len(name.encode('utf-16-le')) // 2 > GIFT_NAME_LIMIT:
+            return f'Use a single-line gift name of at most {GIFT_NAME_LIMIT} characters.'
+        resolved = self.resolve_gift_emoji(guild, emoji) if len(emoji) <= GIFT_EMOJI_LIMIT else None
+        if resolved is None:
+            return 'Use a Unicode emoji or a custom emoji from this server that the bot can use.'
+        async with self.config.guild(guild).all() as settings:
+            settings['gift_name'] = name
+            settings['gift_emoji'] = str(resolved)
+        return None
 
     async def loop(self, guild):
         config = self.config.guild(guild)
@@ -395,7 +484,9 @@ class HolidayHunt(commands.Cog):
         self.views = {active for active in self.views if not active.is_finished()}
         self.views.add(view)
         try:
-            view.message = await ctx.send(self.settings_text(settings), view=view)
+            view.message = await ctx.send(
+                self.settings_text(settings), view=view, allowed_mentions=discord.AllowedMentions.none()
+            )
         except discord.HTTPException:
             view.stop()
             self.views.discard(view)
@@ -407,7 +498,7 @@ class HolidayHunt(commands.Cog):
         """Show automatic drop channels, status, and interval."""
         settings = await self.config.guild(ctx.guild).all()
         for page in pagify(self.settings_text(settings, channel_limit=None)):
-            await ctx.send(page)
+            await ctx.send(page, allowed_mentions=discord.AllowedMentions.none())
 
     def settings_text(self, settings, *, channel_limit=30):
         status = 'on' if settings['enabled'] else 'off'
@@ -417,12 +508,28 @@ class HolidayHunt(commands.Cog):
         ) or 'No drop channels configured.'
         if channel_limit is not None and len(channel_ids) > channel_limit:
             channels += f'\n…and {len(channel_ids) - channel_limit} more. Use `holiday settings` for the full list.'
+        gift_name = discord.utils.escape_markdown(settings['gift_name'])
         return (
             '**HolidayHunt settings**\n'
             f'Automatic drops are **{status}**. '
-            f'The interval is **{settings["minimum"]}–{settings["maximum"]} seconds**.\n\n'
+            f'The interval is **{settings["minimum"]}–{settings["maximum"]} seconds**.\n'
+            f'Gift appearance: {settings["gift_emoji"]} {gift_name}\n\n'
             f'**Drop channels**\n{channels}'
         )
+
+    @holiday.command(name='appearance')
+    @commands.admin_or_permissions(administrator=True)
+    async def set_gift_appearance(self, ctx, emoji: str, *, name: str):
+        """Set the emoji and name used for new gifts."""
+        error = await self.set_appearance(ctx.guild, name, emoji)
+        await ctx.send(error or 'Gift appearance updated for new drops.')
+
+    @holiday.command(name='resetappearance')
+    @commands.admin_or_permissions(administrator=True)
+    async def reset_gift_appearance(self, ctx):
+        """Restore the default gift name and emoji."""
+        await self.set_appearance(ctx.guild, DEFAULT_GIFT_NAME, DEFAULT_GIFT_EMOJI)
+        await ctx.send('New gifts will use the default name and emoji.')
 
     @holiday.command(name='start')
     @commands.admin_or_permissions(administrator=True)
