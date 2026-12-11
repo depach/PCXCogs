@@ -122,7 +122,7 @@ class LetterActions(discord.ui.View):
         super().__init__(timeout=None)
         self.cog = cog
 
-    @discord.ui.button(label='Report Message', custom_id='sleighmail:report', style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label='Report Message', custom_id='sleighmail:report', style=discord.ButtonStyle.success)
     async def report(self, interaction, _button):
         await interaction.response.defer(ephemeral=True, thinking=True)
         result = await self.cog.handle_letter_action(interaction, block=False)
@@ -415,7 +415,7 @@ class SleighMail(commands.Cog):
 
     async def deliver_letter(self, guild, settings, inbox, recipient, sender_id, message):
         embed = discord.Embed(title='💌 From the North Pole', description=message, color=0xA83246)
-        embed.set_footer(text='With Love\nyour Secret Santa')
+        embed.set_footer(text='With Love,\nYour Secret Santa')
         path = self.thumbnail_path(guild)
         attachment = {}
         warning = ''
