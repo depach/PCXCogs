@@ -13,8 +13,12 @@ log = logging.getLogger(__name__)
 GIFTS = [('Common',10,60), ('Rare',25,25), ('Epic',50,12), ('Legendary',100,3)]
 DEFAULT_GIFT_NAME = 'Present'
 DEFAULT_GIFT_EMOJI = '🎁'
+DEFAULT_GIFT_SENDER = 'Santa'
+DEFAULT_GIFT_MESSAGE = 'Oh deer! Be the first to unwrap it!'
 GIFT_NAME_LIMIT = 50
 GIFT_EMOJI_LIMIT = 64
+GIFT_SENDER_LIMIT = 50
+GIFT_MESSAGE_LIMIT = 1000
 DROP_CHANNEL_TYPES = [
     discord.ChannelType.text,
     discord.ChannelType.news,
@@ -213,8 +217,19 @@ class HolidayHuntAppearance(discord.ui.Modal, title='Gift appearance'):
             label='Gift emoji', default=settings['gift_emoji'], max_length=GIFT_EMOJI_LIMIT,
             placeholder=f'Leave blank for {DEFAULT_GIFT_EMOJI}', required=False,
         )
+        self.sender = discord.ui.TextInput(
+            label='Sender name', default=settings['gift_sender'], max_length=GIFT_SENDER_LIMIT,
+            placeholder=f'Leave blank for {DEFAULT_GIFT_SENDER}', required=False,
+        )
+        self.message = discord.ui.TextInput(
+            label='Drop message', default=settings['gift_message'], max_length=GIFT_MESSAGE_LIMIT,
+            style=discord.TextStyle.paragraph, placeholder=f'Leave blank for "{DEFAULT_GIFT_MESSAGE}"',
+            required=False,
+        )
         self.add_item(self.gift_name)
         self.add_item(self.emoji)
+        self.add_item(self.sender)
+        self.add_item(self.message)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await self.panel.interaction_check(interaction)
@@ -222,7 +237,8 @@ class HolidayHuntAppearance(discord.ui.Modal, title='Gift appearance'):
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer()
         error = await self.panel.cog.set_appearance(
-            interaction.guild, self.gift_name.value, self.emoji.value
+            interaction.guild, name=self.gift_name.value, emoji=self.emoji.value,
+            sender=self.sender.value, message=self.message.value,
         )
         await self.panel.refresh(interaction, error or 'Gift appearance updated for new drops.')
 
@@ -307,6 +323,7 @@ class HolidayHunt(commands.Cog):
         self.config.register_guild(
             channel=0, channels=[], enabled=False, minimum=300, maximum=900,
             gift_name=DEFAULT_GIFT_NAME, gift_emoji=DEFAULT_GIFT_EMOJI,
+            gift_sender=DEFAULT_GIFT_SENDER, gift_message=DEFAULT_GIFT_MESSAGE,
         )
         self.config.register_member(score={'points':0, 'gifts':0})
         self.tasks = {}
@@ -352,7 +369,11 @@ class HolidayHunt(commands.Cog):
         emoji = self.resolve_gift_emoji(channel.guild, settings['gift_emoji']) or DEFAULT_GIFT_EMOJI
         self.views = {v for v in self.views if not v.is_finished()}
         view = Gift(self, name, emoji)
-        embed = discord.Embed(title=f'{emoji} Santa dropped a {name}!', description='Oh deer! Be the first to unwrap it!', color=0xB22222)
+        embed = discord.Embed(
+            title=f'{emoji} {settings["gift_sender"]} dropped a {name}!',
+            description=settings['gift_message'],
+            color=0xB22222,
+        )
         embed.set_footer(text='Ho Ho Homo • The Gayborhood')
         file = self.art(embed, 'gift_drop.gif')
         kwargs = {'file':file} if file else {}
@@ -381,17 +402,30 @@ class HolidayHunt(commands.Cog):
             return value
         return None
 
-    async def set_appearance(self, guild, name, emoji):
-        name = name.strip() or DEFAULT_GIFT_NAME
-        emoji = emoji.strip() or DEFAULT_GIFT_EMOJI
-        if not name.isprintable() or len(name.encode('utf-16-le')) // 2 > GIFT_NAME_LIMIT:
-            return f'Use a single-line gift name of at most {GIFT_NAME_LIMIT} characters.'
-        resolved = self.resolve_gift_emoji(guild, emoji) if len(emoji) <= GIFT_EMOJI_LIMIT else None
-        if resolved is None:
-            return 'Use a Unicode emoji or a custom emoji from this server that the bot can use.'
+    async def set_appearance(self, guild, *, name=None, emoji=None, sender=None, message=None):
+        changes = {}
+        for key, label, value, default, limit in (
+            ('gift_name', 'gift name', name, DEFAULT_GIFT_NAME, GIFT_NAME_LIMIT),
+            ('gift_sender', 'sender name', sender, DEFAULT_GIFT_SENDER, GIFT_SENDER_LIMIT),
+        ):
+            if value is not None:
+                value = value.strip() or default
+                if not value.isprintable() or len(value.encode('utf-16-le')) // 2 > limit:
+                    return f'Use a single-line {label} of at most {limit} characters.'
+                changes[key] = value
+        if emoji is not None:
+            emoji = emoji.strip() or DEFAULT_GIFT_EMOJI
+            resolved = self.resolve_gift_emoji(guild, emoji) if len(emoji) <= GIFT_EMOJI_LIMIT else None
+            if resolved is None:
+                return 'Use a Unicode emoji or a custom emoji from this server that the bot can use.'
+            changes['gift_emoji'] = str(resolved)
+        if message is not None:
+            message = message.strip() or DEFAULT_GIFT_MESSAGE
+            if len(message.encode('utf-16-le')) // 2 > GIFT_MESSAGE_LIMIT:
+                return f'Use a drop message of at most {GIFT_MESSAGE_LIMIT} characters.'
+            changes['gift_message'] = message
         async with self.config.guild(guild).all() as settings:
-            settings['gift_name'] = name
-            settings['gift_emoji'] = str(resolved)
+            settings.update(changes)
         return None
 
     async def loop(self, guild):
@@ -547,15 +581,22 @@ class HolidayHunt(commands.Cog):
     @commands.admin_or_permissions(administrator=True)
     async def set_gift_appearance(self, ctx, emoji: str, *, name: str):
         """Set the emoji and name used for new gifts."""
-        error = await self.set_appearance(ctx.guild, name, emoji)
+        error = await self.set_appearance(ctx.guild, name=name, emoji=emoji)
         await ctx.send(error or 'Gift appearance updated for new drops.')
+
+    @holiday.command(name='droptext')
+    @commands.admin_or_permissions(administrator=True)
+    async def set_drop_text(self, ctx, sender: str, *, message: str):
+        """Set the sender name and message shown on new drops."""
+        error = await self.set_appearance(ctx.guild, sender=sender, message=message)
+        await ctx.send(error or 'Sender and message updated for new drops.')
 
     @holiday.command(name='resetappearance')
     @commands.admin_or_permissions(administrator=True)
     async def reset_gift_appearance(self, ctx):
-        """Restore the default gift name and emoji."""
-        await self.set_appearance(ctx.guild, DEFAULT_GIFT_NAME, DEFAULT_GIFT_EMOJI)
-        await ctx.send('New gifts will use the default name and emoji.')
+        """Restore the default gift name, emoji, sender, and drop message."""
+        await self.set_appearance(ctx.guild, name='', emoji='', sender='', message='')
+        await ctx.send('New gifts will use the default appearance.')
 
     @holiday.command(name='start')
     @commands.admin_or_permissions(administrator=True)
