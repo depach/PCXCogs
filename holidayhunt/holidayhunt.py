@@ -141,7 +141,9 @@ class HolidayHuntPanel(discord.ui.View):
             await interaction.response.send_message('Select at least one channel to remove.', ephemeral=True)
             return
         await interaction.response.defer()
-        count, stopped = await self.cog.remove_drop_channels(interaction.guild, channel_ids)
+        count, stopped = await self.cog.remove_drop_channels(
+            interaction.guild, channel_ids, actor=interaction.user
+        )
         message = f'Removed {count} drop channel(s).' if count else 'None of those channels are on the drop list.'
         if stopped:
             message += ' Automatic drops are now off.'
@@ -150,13 +152,13 @@ class HolidayHuntPanel(discord.ui.View):
     @discord.ui.button(label='Start', style=discord.ButtonStyle.success, row=2)
     async def start(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
-        started = await self.cog.start_drops(interaction.guild)
+        started = await self.cog.start_drops(interaction.guild, actor=interaction.user)
         await self.refresh(interaction, 'Automatic drops are on.' if started else 'Add a drop channel first.')
 
     @discord.ui.button(label='Stop', style=discord.ButtonStyle.danger, row=2)
     async def stop_drops(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
-        await self.cog.stop_drops(interaction.guild)
+        await self.cog.stop_drops(interaction.guild, actor=interaction.user)
         await self.refresh(interaction, 'Automatic drops are off. Existing gifts can still be claimed until expiry.')
 
     @discord.ui.button(label='Interval', style=discord.ButtonStyle.secondary, row=2)
@@ -176,6 +178,27 @@ class HolidayHuntPanel(discord.ui.View):
         await interaction.edit_original_response(
             content=self.cog.settings_text(settings), allowed_mentions=discord.AllowedMentions.none()
         )
+
+    @discord.ui.select(
+        cls=discord.ui.ChannelSelect,
+        placeholder='Set logging channel',
+        channel_types=DROP_CHANNEL_TYPES,
+        row=3,
+    )
+    async def select_log_channel(self, interaction: discord.Interaction, _select: discord.ui.ChannelSelect):
+        channel_ids = self.selected_channel_ids(interaction)
+        if not channel_ids:
+            await interaction.response.send_message('Select a channel for HolidayHunt logs.', ephemeral=True)
+            return
+        await interaction.response.defer()
+        message = await self.cog.configure_log_channel(interaction.guild, channel_ids[0])
+        await self.refresh(interaction, message)
+
+    @discord.ui.button(label='Disable Logging', style=discord.ButtonStyle.secondary, row=4)
+    async def clear_log_channel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        message = await self.cog.configure_log_channel(interaction.guild, 0)
+        await self.refresh(interaction, message)
 
 
 class HolidayHuntInterval(discord.ui.Modal, title='Gift drop interval'):
@@ -271,7 +294,14 @@ class Gift(discord.ui.View):
             )
             return
         async with self.claim_lock:
-            await self.award(interaction, button)
+            award = await self.award(interaction, button)
+        if award:
+            rarity, points = award
+            await self.cog.send_gift_log(
+                interaction.guild.id,
+                f'**Gift claimed** in <#{interaction.channel_id}> by {interaction.user.mention}. '
+                f'**{rarity}** · **+{points} points** · Message `{interaction.message.id}`',
+            )
 
     async def award(self, interaction: discord.Interaction, button: discord.ui.Button):
         try:
@@ -302,7 +332,11 @@ class Gift(discord.ui.View):
             await interaction.edit_original_response(embed=embed, view=self, attachments=[file] if file else [])
         except (discord.HTTPException, OSError):
             log.warning('Could not update claimed gift on message %s.', interaction.message.id, exc_info=True)
-            await interaction.followup.send(f'You earned **{points} Christmas points!**', ephemeral=True)
+            try:
+                await interaction.followup.send(f'You earned **{points} Christmas points!**', ephemeral=True)
+            except discord.HTTPException:
+                log.warning('Could not confirm gift claim on message %s.', interaction.message.id, exc_info=True)
+        return rarity, points
 
     async def close_for_expiry(self):
         self.expired = True
@@ -317,7 +351,7 @@ class HolidayHunt(commands.Cog):
         self.config = Config.get_conf(self, identifier=763920184651, force_registration=True)
         self.config.register_global(pending_gifts={})
         self.config.register_guild(
-            channel=0, channels=[], enabled=False, minimum=300, maximum=900,
+            channel=0, channels=[], enabled=False, minimum=300, maximum=900, log_channel=0,
             gift_name=DEFAULT_GIFT_NAME, gift_emoji=DEFAULT_GIFT_EMOJI,
             gift_sender=DEFAULT_GIFT_SENDER, gift_message=DEFAULT_GIFT_MESSAGE,
         )
@@ -350,7 +384,7 @@ class HolidayHunt(commands.Cog):
         for message_id, record in (await self.config.pending_gifts()).items():
             channel = self.bot.get_partial_messageable(record['channel_id'])
             message = channel.get_partial_message(int(message_id))
-            self.schedule_gift_cleanup(message, record['expires_at'])
+            self.schedule_gift_cleanup(message, record['expires_at'], guild_id=record.get('guild_id'))
         for guild in self.bot.guilds:
             if await self.config.guild(guild).enabled():
                 self.launch(guild)
@@ -367,7 +401,7 @@ class HolidayHunt(commands.Cog):
             return discord.File(path, filename=name)
         return None
 
-    async def drop(self, channel):
+    async def drop(self, channel, *, actor=None):
         settings = await self.config.guild(channel.guild).all()
         name = settings['gift_name']
         emoji = self.resolve_gift_emoji(channel.guild, settings['gift_emoji']) or DEFAULT_GIFT_EMOJI
@@ -384,31 +418,37 @@ class HolidayHunt(commands.Cog):
         message = await channel.send(embed=embed, view=view, **kwargs)
         self.views.add(view)
         expires_at = message.created_at.timestamp() + GIFT_LIFETIME
-        record_task = asyncio.create_task(self.record_gift(message.id, channel.id, expires_at))
+        guild_id = channel.guild.id
+        record_task = asyncio.create_task(self.record_gift(message.id, channel.id, guild_id, expires_at))
         self.gift_record_tasks.add(record_task)
         record_task.add_done_callback(self.gift_record_tasks.discard)
-        self.schedule_gift_cleanup(message, expires_at, view=view, record_task=record_task)
+        self.schedule_gift_cleanup(message, expires_at, guild_id=guild_id, view=view, record_task=record_task)
+        source = f'Manual drop by {actor.mention}' if actor is not None else 'Automatic drop'
+        await self.send_gift_log(guild_id, f'**Gift dropped** in <#{channel.id}>. {source} · [View gift]({message.jump_url})')
 
-    async def record_gift(self, message_id, channel_id, expires_at):
+    async def record_gift(self, message_id, channel_id, guild_id, expires_at):
         try:
             async with self.config.pending_gifts() as pending:
-                pending[str(message_id)] = {'channel_id': channel_id, 'expires_at': expires_at}
+                pending[str(message_id)] = {
+                    'channel_id': channel_id, 'guild_id': guild_id, 'expires_at': expires_at,
+                }
         except Exception:
             log.exception('Could not save cleanup record for gift message %s.', message_id)
 
-    def schedule_gift_cleanup(self, message, expires_at, *, view=None, record_task=None):
+    def schedule_gift_cleanup(self, message, expires_at, *, guild_id, view=None, record_task=None):
         if message.id not in self.gift_cleanup_tasks:
             self.gift_cleanup_tasks[message.id] = asyncio.create_task(
-                self.cleanup_gift(message, expires_at, view=view, record_task=record_task)
+                self.cleanup_gift(message, expires_at, guild_id=guild_id, view=view, record_task=record_task)
             )
 
-    async def cleanup_gift(self, message, expires_at, *, view, record_task):
+    async def cleanup_gift(self, message, expires_at, *, guild_id, view, record_task):
         try:
             if record_task is not None:
                 await asyncio.shield(record_task)
             await asyncio.sleep(max(0, expires_at - time.time()))
             if view is not None:
                 await view.close_for_expiry()
+            removed = False
             while True:
                 try:
                     await message.delete()
@@ -418,9 +458,14 @@ class HolidayHunt(commands.Cog):
                     log.warning('Could not delete expired gift message %s. Will retry.', message.id, exc_info=True)
                     await asyncio.sleep(GIFT_CLEANUP_RETRY)
                 else:
+                    removed = True
                     break
             async with self.config.pending_gifts() as pending:
                 pending.pop(str(message.id), None)
+            if removed and guild_id is not None:
+                await self.send_gift_log(
+                    guild_id, f'**Gift expired** in <#{message.channel.id}>. Message `{message.id}` was deleted.'
+                )
         finally:
             self.gift_cleanup_tasks.pop(message.id, None)
 
@@ -503,21 +548,46 @@ class HolidayHunt(commands.Cog):
         return list(settings['channels']) or ([settings['channel']] if settings['channel'] else [])
 
     @staticmethod
-    def can_drop_in(channel, bot_member):
-        if not isinstance(channel, discord.abc.Messageable):
-            return False
-        permissions = channel.permissions_for(bot_member)
+    def can_send_in(channel, permissions):
         can_send = (
             permissions.send_messages_in_threads
             if isinstance(channel, discord.Thread)
             else permissions.send_messages
         )
+        return permissions.view_channel and can_send
+
+    def can_drop_in(self, channel, bot_member):
+        if not isinstance(channel, discord.abc.Messageable):
+            return False
+        permissions = channel.permissions_for(bot_member)
         return (
-            permissions.view_channel
-            and can_send
+            self.can_send_in(channel, permissions)
             and permissions.embed_links
             and (permissions.attach_files or not (ASSETS / 'gift_drop.gif').is_file())
         )
+
+    async def configure_log_channel(self, guild, channel_id):
+        if channel_id:
+            try:
+                channel = await self.resolve_drop_channel(guild, channel_id)
+            except (discord.HTTPException, discord.InvalidData):
+                return f'I could not access <#{channel_id}>.'
+            if not isinstance(channel, discord.abc.Messageable) or not self.can_send_in(
+                channel, channel.permissions_for(guild.me)
+            ):
+                return f'I need permission to view and send messages in <#{channel_id}>.'
+        async with self.config.guild(guild).all() as settings:
+            settings['log_channel'] = channel_id
+        return f'HolidayHunt logs will go to <#{channel_id}>.' if channel_id else 'HolidayHunt logging is off.'
+
+    async def send_gift_log(self, guild_id, content):
+        try:
+            channel_id = await self.config.guild_from_id(guild_id).log_channel()
+            if channel_id:
+                channel = self.bot.get_partial_messageable(channel_id)
+                await channel.send(content, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True)
+        except Exception:
+            log.warning('Could not send a HolidayHunt log in guild %s.', guild_id, exc_info=True)
 
     @commands.group(name='holiday', invoke_without_command=True)
     @commands.guild_only()
@@ -555,7 +625,7 @@ class HolidayHunt(commands.Cog):
             await ctx.send('Provide a channel mention or channel ID.')
             return
         channel_id = int(match[1] or match[2])
-        count, stopped = await self.remove_drop_channels(ctx.guild, {channel_id})
+        count, stopped = await self.remove_drop_channels(ctx.guild, {channel_id}, actor=ctx.author)
         if count:
             message = f'Removed <#{channel_id}> from the automatic drop list.'
             if stopped:
@@ -564,12 +634,13 @@ class HolidayHunt(commands.Cog):
             message = 'That channel is not on the automatic drop list.'
         await ctx.send(message)
 
-    async def remove_drop_channels(self, guild, to_remove):
+    async def remove_drop_channels(self, guild, to_remove, *, actor):
         async with self.config.guild(guild).all() as settings:
             channel_ids = self.drop_channel_ids(settings)
             remaining = [channel_id for channel_id in channel_ids if channel_id not in to_remove]
             removed = len(channel_ids) - len(remaining)
             stopped = bool(removed and not remaining)
+            was_enabled = settings['enabled']
             if removed:
                 settings['channels'] = remaining
                 settings['channel'] = 0
@@ -577,6 +648,10 @@ class HolidayHunt(commands.Cog):
                 settings['enabled'] = False
         if stopped:
             self.cancel_loop(guild)
+            if was_enabled:
+                await self.send_gift_log(
+                    guild.id, f'**Automatic drops stopped** when {actor.mention} removed the last drop channel.'
+                )
         return removed, stopped
 
     @holiday.command(name='panel', aliases=['settingspanel'])
@@ -606,6 +681,7 @@ class HolidayHunt(commands.Cog):
 
     def settings_text(self, settings, *, channel_limit=30):
         status = 'on' if settings['enabled'] else 'off'
+        log_channel = f'<#{settings["log_channel"]}>' if settings['log_channel'] else 'Off'
         channel_ids = self.drop_channel_ids(settings)
         channels = '\n'.join(
             f'- <#{channel_id}> (`{channel_id}`)' for channel_id in channel_ids[:channel_limit]
@@ -617,9 +693,22 @@ class HolidayHunt(commands.Cog):
             '**HolidayHunt settings**\n'
             f'Automatic drops are **{status}**. '
             f'The interval is **{settings["minimum"]}–{settings["maximum"]} seconds**.\n'
+            f'Logging channel: {log_channel}\n'
             f'Gift appearance: {settings["gift_emoji"]} {gift_name}\n\n'
             f'**Drop channels**\n{channels}'
         )
+
+    @holiday.command(name='logchannel')
+    @commands.admin_or_permissions(administrator=True)
+    async def set_log_channel(self, ctx, channel: discord.TextChannel | discord.Thread):
+        """Set the channel that receives HolidayHunt logs."""
+        await ctx.send(await self.configure_log_channel(ctx.guild, channel.id))
+
+    @holiday.command(name='nologchannel')
+    @commands.admin_or_permissions(administrator=True)
+    async def disable_log_channel(self, ctx):
+        """Turn off HolidayHunt logs for this server."""
+        await ctx.send(await self.configure_log_channel(ctx.guild, 0))
 
     @holiday.command(name='appearance')
     @commands.admin_or_permissions(administrator=True)
@@ -646,17 +735,20 @@ class HolidayHunt(commands.Cog):
     @commands.admin_or_permissions(administrator=True)
     async def start(self, ctx):
         """Start automatic gifts using the configured channel list."""
-        if not await self.start_drops(ctx.guild):
+        if not await self.start_drops(ctx.guild, actor=ctx.author):
             await ctx.send(f'Add a drop channel first with `{ctx.clean_prefix}holiday addchannel #channel`.')
             return
         await ctx.send('🎅 Ho Ho Homo is officially underway!')
 
-    async def start_drops(self, guild):
+    async def start_drops(self, guild, *, actor):
         async with self.config.guild(guild).all() as settings:
             if not self.drop_channel_ids(settings):
                 return False
+            was_enabled = settings['enabled']
             settings['enabled'] = True
         self.launch(guild)
+        if not was_enabled:
+            await self.send_gift_log(guild.id, f'**Automatic drops started** by {actor.mention}.')
         return True
 
     def cancel_loop(self, guild):
@@ -668,13 +760,16 @@ class HolidayHunt(commands.Cog):
     @commands.admin_or_permissions(administrator=True)
     async def stop(self, ctx):
         """Stop automatic gifts in all configured channels."""
-        await self.stop_drops(ctx.guild)
+        await self.stop_drops(ctx.guild, actor=ctx.author)
         await ctx.send('Automatic gift drops stopped. Existing gifts may still be claimed until expiry.')
 
-    async def stop_drops(self, guild):
+    async def stop_drops(self, guild, *, actor):
         async with self.config.guild(guild).all() as settings:
+            was_enabled = settings['enabled']
             settings['enabled'] = False
         self.cancel_loop(guild)
+        if was_enabled:
+            await self.send_gift_log(guild.id, f'**Automatic drops stopped** by {actor.mention}.')
 
     @holiday.command(name='drop')
     @commands.admin_or_permissions(administrator=True)
@@ -684,7 +779,7 @@ class HolidayHunt(commands.Cog):
         if not self.can_drop_in(channel, ctx.me):
             await ctx.send(f'I need permission to view {channel.mention} and send gift embeds and any configured artwork there.')
             return
-        await self.drop(channel)
+        await self.drop(channel, actor=ctx.author)
 
     @holiday.command(name='interval')
     @commands.admin_or_permissions(administrator=True)
