@@ -414,9 +414,8 @@ class SleighMail(commands.Cog):
         return sender_id in settings['blocked'].get(str(recipient_id), [])
 
     async def deliver_letter(self, guild, settings, inbox, recipient, sender_id, message):
-        embed = discord.Embed(title='💌 A Letter from the North Pole', description=message, color=0xA83246)
-        embed.add_field(name='To', value=recipient.mention)
-        embed.set_footer(text='With love, your Secret Santa • The Gayborhood')
+        embed = discord.Embed(title='💌 From the North Pole', description=message, color=0xA83246)
+        embed.set_footer(text='With Love\nyour Secret Santa')
         path = self.thumbnail_path(guild)
         attachment = {}
         warning = ''
@@ -437,8 +436,12 @@ class SleighMail(commands.Cog):
                 embed.set_thumbnail(url=f'attachment://{filename}')
                 attachment['file'] = discord.File(io.BytesIO(data), filename=filename)
         delivery = await inbox.send(
+            content=(
+                f'Merry Christmas {recipient.mention}! 🎁\n\n'
+                "Special delivery from the North Pole! Now, who's Santa's favorite little ho-ho-ho?"
+            ),
             embed=embed, view=self.letter_buttons,
-            allowed_mentions=discord.AllowedMentions.none(),
+            allowed_mentions=discord.AllowedMentions(users=[recipient], roles=False, everyone=False, replied_user=False),
             **attachment,
         )
         try:
