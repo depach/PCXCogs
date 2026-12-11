@@ -414,8 +414,7 @@ class SleighMail(commands.Cog):
         return sender_id in settings['blocked'].get(str(recipient_id), [])
 
     async def deliver_letter(self, guild, settings, inbox, recipient, sender_id, message):
-        embed = discord.Embed(title='💌 You have Sleigh Mail!', description=message, color=0xA83246)
-        embed.add_field(name='To', value=recipient.mention)
+        embed = discord.Embed(title='📫 A Letter from the North Pole', description=message, color=0xA83246)
         embed.set_footer(text='With love, your Secret Santa • The Gayborhood')
         path = self.thumbnail_path(guild)
         attachment = {}
