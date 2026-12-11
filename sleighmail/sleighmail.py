@@ -1,5 +1,6 @@
 import asyncio
 import io
+import logging
 import time
 import secrets
 from pathlib import Path
@@ -7,9 +8,11 @@ from tempfile import TemporaryDirectory
 import discord
 from redbot.core import commands, Config
 from redbot.core.data_manager import cog_data_path
+from redbot.core.utils.chat_formatting import pagify
 
 
 THUMBNAIL_LIMIT = 512 * 1024
+log = logging.getLogger(__name__)
 
 
 def thumbnail_extension(data):
@@ -105,6 +108,32 @@ class SleighMailPanel(discord.ui.View):
         await interaction.response.defer()
         await self.refresh(interaction)
 
+    @discord.ui.button(label='Toggle Staff Approval', style=discord.ButtonStyle.secondary, row=2)
+    async def toggle_approval(self, interaction, _button):
+        await interaction.response.defer()
+        required = await self.cog.set_approval(interaction.guild)
+        await self.refresh(interaction, self.cog.approval_text(required))
+
+
+class LetterActions(discord.ui.View):
+    """Persistent recipient controls for delivered letters."""
+
+    def __init__(self, cog):
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(label='Report Message', custom_id='sleighmail:report', style=discord.ButtonStyle.secondary)
+    async def report(self, interaction, _button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        result = await self.cog.handle_letter_action(interaction, block=False)
+        await interaction.edit_original_response(content=result)
+
+    @discord.ui.button(label='Block Sender', custom_id='sleighmail:block', style=discord.ButtonStyle.danger)
+    async def block(self, interaction, _button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        result = await self.cog.handle_letter_action(interaction, block=True)
+        await interaction.edit_original_response(content=result)
+
 
 class LetterModal(discord.ui.Modal, title='Write a Secret Santa letter'):
     letter = discord.ui.TextInput(label='Your holiday message', style=discord.TextStyle.paragraph, max_length=1500)
@@ -125,11 +154,22 @@ class SleighMail(commands.Cog):
         self.bot = bot
         self.thumbnail_dir = cog_data_path(self)
         self.config = Config.get_conf(self, identifier=726381940125, force_registration=True)
-        self.config.register_guild(inbox=None, review=None, enabled=False, pending={}, cooldowns={})
+        self.config.register_guild(
+            inbox=None, review=None, enabled=False, require_approval=True,
+            pending={}, cooldowns={}, delivered={}, blocked={},
+        )
         self.lock = asyncio.Lock()
         self.panels = set()
+        self.letter_actions = LetterActions(self)
+        # Render the buttons without registering a separate view for every letter.
+        self.letter_buttons = LetterActions(self)
+        self.letter_buttons.stop()
+
+    async def cog_load(self):
+        self.bot.add_view(self.letter_actions)
 
     def cog_unload(self):
+        self.letter_actions.stop()
         for panel in self.panels:
             panel.stop()
 
@@ -169,6 +209,19 @@ class SleighMail(commands.Cog):
             sender = str(interaction.user.id)
             if now - data['cooldowns'].get(sender, 0) < 120:
                 await interaction.followup.send('Please wait two minutes between letters.', ephemeral=True)
+                return
+            if self.sender_blocked(data, recipient.id, interaction.user.id):
+                await interaction.followup.send('This letter could not be delivered.', ephemeral=True)
+                return
+            if not data['require_approval']:
+                try:
+                    await self.deliver_letter(guild, settings, inbox, recipient, interaction.user.id, message)
+                except discord.HTTPException:
+                    await interaction.followup.send('Delivery failed. Please try later.', ephemeral=True)
+                    return
+                async with settings.cooldowns() as cooldowns:
+                    cooldowns[sender] = now
+                await interaction.followup.send('Your letter was delivered anonymously.', ephemeral=True)
                 return
             if len(data['pending']) >= 200:
                 await interaction.followup.send('The mail queue is full.', ephemeral=True)
@@ -213,8 +266,8 @@ class SleighMail(commands.Cog):
 
     async def settings_text(self, guild):
         settings = self.config.guild(guild)
-        enabled, inbox, review = await asyncio.gather(
-            settings.enabled(), settings.inbox(), settings.review(),
+        enabled, inbox, review, require_approval = await asyncio.gather(
+            settings.enabled(), settings.inbox(), settings.review(), settings.require_approval(),
         )
         status = 'Open' if enabled else 'Closed'
         inbox_text = f'<#{inbox}>' if inbox else 'Not configured'
@@ -222,9 +275,28 @@ class SleighMail(commands.Cog):
         return (
             '**Sleigh Mail settings**\n'
             f'**Submissions** {status}\n'
+            f'**Staff approval** {"Required" if require_approval else "Off"}\n'
             f'**Delivery inbox** {inbox_text}\n'
             f'**Private staff review** {review_text}'
         )
+
+    @sleighmail.command(name='approval')
+    async def approval(self, ctx, enabled: bool):
+        """Turn staff approval for new letters on or off."""
+        required = await self.set_approval(ctx.guild, enabled)
+        await ctx.send(self.approval_text(required))
+
+    async def set_approval(self, guild, enabled=None):
+        async with self.lock, self.config.guild(guild).all() as settings:
+            required = not settings['require_approval'] if enabled is None else enabled
+            settings['require_approval'] = required
+        return required
+
+    @staticmethod
+    def approval_text(required):
+        if required:
+            return 'Staff approval is required for new letters.'
+        return 'New letters will be delivered directly. Letters already pending still need review.'
 
     @sleighmail.command(name='setup')
     async def configure(self, ctx, inbox: discord.TextChannel, review: discord.TextChannel):
@@ -325,35 +397,111 @@ class SleighMail(commands.Cog):
             recipient = ctx.guild.get_member(record['recipient'])
             if not recipient:
                 return await ctx.send('Recipient is no longer available.')
-            embed = discord.Embed(title='💌 You have Sleigh Mail!', description=record['message'], color=0xA83246)
-            embed.add_field(name='To', value=recipient.mention)
-            embed.set_footer(text='With love, your Secret Santa • The Gayborhood')
-            path = self.thumbnail_path(ctx.guild)
-            attachment = {}
-            thumbnail_warning = ''
+            if self.sender_blocked(data, recipient.id, record['sender']):
+                async with settings.pending() as pending:
+                    pending.pop(key, None)
+                return await ctx.send('Letter removed from the queue because the recipient blocked this sender.')
             try:
-                data = path.read_bytes()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                thumbnail_warning = ' The saved thumbnail could not be read.'
-            else:
-                extension = thumbnail_extension(data)
-                if extension is None:
-                    thumbnail_warning = ' The saved thumbnail is invalid.'
-                elif not inbox.permissions_for(ctx.me).attach_files:
-                    thumbnail_warning = ' I need Attach Files permission in the inbox to include the thumbnail.'
-                else:
-                    filename = f'sleighmail-thumbnail.{extension}'
-                    embed.set_thumbnail(url=f'attachment://{filename}')
-                    attachment['file'] = discord.File(io.BytesIO(data), filename=filename)
-            try:
-                await inbox.send(content=recipient.mention, embed=embed, allowed_mentions=discord.AllowedMentions(users=[recipient], roles=False, everyone=False, replied_user=False), **attachment)
+                warning = await self.deliver_letter(ctx.guild, settings, inbox, recipient, record['sender'], record['message'])
             except discord.HTTPException:
                 return await ctx.send('Posting failed; letter remains pending.')
             async with settings.pending() as pending:
                 pending.pop(key, None)
-            await ctx.send(f'Letter {key} delivered.{thumbnail_warning}')
+            await ctx.send(f'Letter {key} delivered.{warning}')
+
+    @staticmethod
+    def sender_blocked(settings, recipient_id, sender_id):
+        return sender_id in settings['blocked'].get(str(recipient_id), [])
+
+    async def deliver_letter(self, guild, settings, inbox, recipient, sender_id, message):
+        embed = discord.Embed(title='💌 You have Sleigh Mail!', description=message, color=0xA83246)
+        embed.add_field(name='To', value=recipient.mention)
+        embed.set_footer(text='With love, your Secret Santa • The Gayborhood')
+        path = self.thumbnail_path(guild)
+        attachment = {}
+        warning = ''
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            warning = ' The saved thumbnail could not be read.'
+        else:
+            extension = thumbnail_extension(data)
+            if extension is None:
+                warning = ' The saved thumbnail is invalid.'
+            elif not inbox.permissions_for(guild.me).attach_files:
+                warning = ' I need Attach Files permission in the inbox to include the thumbnail.'
+            else:
+                filename = f'sleighmail-thumbnail.{extension}'
+                embed.set_thumbnail(url=f'attachment://{filename}')
+                attachment['file'] = discord.File(io.BytesIO(data), filename=filename)
+        delivery = await inbox.send(
+            content=recipient.mention, embed=embed, view=self.letter_buttons,
+            allowed_mentions=discord.AllowedMentions(users=[recipient], roles=False, everyone=False, replied_user=False),
+            **attachment,
+        )
+        try:
+            async with settings.delivered() as delivered:
+                delivered[str(delivery.id)] = {
+                    'sender': sender_id, 'recipient': recipient.id, 'channel_id': inbox.id, 'reported_at': None,
+                }
+        except Exception:
+            log.exception('Could not save recipient controls for Sleigh Mail delivery %s.', delivery.id)
+            warning += ' The report and block controls could not be saved.'
+            try:
+                await delivery.edit(view=None)
+            except discord.HTTPException:
+                pass
+        return warning
+
+    async def handle_letter_action(self, interaction, *, block):
+        guild, message = interaction.guild, interaction.message
+        if guild is None or message is None or await self.bot.cog_disabled_in_guild(self, guild):
+            return 'Sleigh Mail controls are unavailable here.'
+        async with self.lock:
+            settings = self.config.guild(guild)
+            message_id = str(message.id)
+            record = (await settings.delivered()).get(message_id)
+            if record is None or record['recipient'] != interaction.user.id:
+                return 'Only the recipient can use these controls on a tracked letter.'
+            if block:
+                async with settings.blocked() as blocked:
+                    senders = blocked.setdefault(str(record['recipient']), [])
+                    if record['sender'] not in senders:
+                        senders.append(record['sender'])
+                return 'This sender can no longer send you Sleigh Mail in this server.'
+            if record['reported_at'] is not None:
+                return 'You have already reported this letter.'
+            async with settings.delivered() as delivered:
+                delivered[message_id]['reported_at'] = time.time()
+            review = guild.get_channel((await settings.review()) or 0)
+            if self.private_channel(review, guild) and review.id != message.channel.id:
+                try:
+                    await review.send('A Sleigh Mail letter was reported. Use the `sleighmail reports` command to view the report list.')
+                except discord.HTTPException:
+                    log.warning('Could not notify staff of a Sleigh Mail report in guild %s.', guild.id)
+            return 'Your report was saved for staff review.'
+
+    @sleighmail.command(name='reports')
+    async def reports(self, ctx):
+        """List reported delivery references in the private review channel."""
+        settings = self.config.guild(ctx.guild)
+        if ctx.channel.id != await settings.review() or not self.private_channel(ctx.channel, ctx.guild):
+            return await ctx.send('Use the private review channel.')
+        records = await settings.delivered()
+        reports = sorted(
+            ((message_id, record) for message_id, record in records.items() if record['reported_at'] is not None),
+            key=lambda item: item[1]['reported_at'], reverse=True,
+        )
+        rows = [
+            f'- Message `{message_id}` in <#{record["channel_id"]}>'
+            for message_id, record in reports
+        ]
+        if not rows:
+            return await ctx.send('No letters have been reported.')
+        for page in pagify('**Sleigh Mail reports**\n' + '\n'.join(rows)):
+            await ctx.send(page)
 
     @sleighmail.command(name='reject')
     async def reject(self, ctx, key: str):
@@ -375,3 +523,14 @@ class SleighMail(commands.Cog):
                             del pending[key]
                 async with settings.cooldowns() as cooldowns:
                     cooldowns.pop(str(user_id), None)
+                async with settings.delivered() as delivered:
+                    for key, record in list(delivered.items()):
+                        if user_id in (record['sender'], record['recipient']):
+                            del delivered[key]
+                async with settings.blocked() as blocked:
+                    blocked.pop(str(user_id), None)
+                    for recipient, senders in list(blocked.items()):
+                        if user_id in senders:
+                            senders.remove(user_id)
+                            if not senders:
+                                del blocked[recipient]
