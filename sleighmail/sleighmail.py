@@ -415,6 +415,7 @@ class SleighMail(commands.Cog):
 
     async def deliver_letter(self, guild, settings, inbox, recipient, sender_id, message):
         embed = discord.Embed(title='💌 A Letter from the North Pole', description=message, color=0xA83246)
+        embed.add_field(name='To', value=recipient.mention)
         embed.set_footer(text='With love, your Secret Santa • The Gayborhood')
         path = self.thumbnail_path(guild)
         attachment = {}
@@ -436,8 +437,8 @@ class SleighMail(commands.Cog):
                 embed.set_thumbnail(url=f'attachment://{filename}')
                 attachment['file'] = discord.File(io.BytesIO(data), filename=filename)
         delivery = await inbox.send(
-            content=recipient.mention, embed=embed, view=self.letter_buttons,
-            allowed_mentions=discord.AllowedMentions(users=[recipient], roles=False, everyone=False, replied_user=False),
+            embed=embed, view=self.letter_buttons,
+            allowed_mentions=discord.AllowedMentions.none(),
             **attachment,
         )
         try:
