@@ -2,6 +2,7 @@ import asyncio
 import logging
 import random
 import re
+import time
 import unicodedata
 from pathlib import Path
 import discord
@@ -20,6 +21,7 @@ GIFT_EMOJI_LIMIT = 64
 GIFT_SENDER_LIMIT = 50
 GIFT_MESSAGE_LIMIT = 1000
 GIFT_LIFETIME = 60
+GIFT_CLEANUP_RETRY = 300
 DROP_CHANNEL_TYPES = [
     discord.ChannelType.text,
     discord.ChannelType.news,
@@ -259,7 +261,6 @@ class Gift(discord.ui.View):
         self.claimed = False
         self.expired = False
         self.claim_lock = asyncio.Lock()
-        self.expiry_task = None
 
     @discord.ui.button(label='Unwrap Present', style=discord.ButtonStyle.green)
     async def claim(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -303,25 +304,18 @@ class Gift(discord.ui.View):
             log.warning('Could not update claimed gift on message %s.', interaction.message.id, exc_info=True)
             await interaction.followup.send(f'You earned **{points} Christmas points!**', ephemeral=True)
 
-    async def expire(self, message):
-        await asyncio.sleep(GIFT_LIFETIME)
+    async def close_for_expiry(self):
         self.expired = True
         async with self.claim_lock:
-            try:
-                await message.delete()
-            except discord.NotFound:
-                pass
-            except discord.HTTPException:
-                log.warning('Could not delete expired gift message %s.', message.id, exc_info=True)
-            finally:
-                self.stop()
-                self.cog.views.discard(self)
+            self.stop()
+            self.cog.views.discard(self)
 
 class HolidayHunt(commands.Cog):
     """Christmas gift hunt for The Gayborhood."""
     def __init__(self, bot):
         self.bot = bot
         self.config = Config.get_conf(self, identifier=763920184651, force_registration=True)
+        self.config.register_global(pending_gifts={})
         self.config.register_guild(
             channel=0, channels=[], enabled=False, minimum=300, maximum=900,
             gift_name=DEFAULT_GIFT_NAME, gift_emoji=DEFAULT_GIFT_EMOJI,
@@ -329,17 +323,19 @@ class HolidayHunt(commands.Cog):
         )
         self.config.register_member(score={'points':0, 'gifts':0})
         self.tasks = {}
+        self.gift_cleanup_tasks = {}
+        self.gift_record_tasks = set()
         self.views = set()
         self.restore = asyncio.create_task(self.resume())
 
-    def cog_unload(self):
-        self.restore.cancel()
-        for task in self.tasks.values():
+    async def cog_unload(self):
+        tasks = [self.restore, *self.tasks.values(), *self.gift_cleanup_tasks.values()]
+        for task in tasks:
             task.cancel()
         for view in self.views:
             view.stop()
-            if isinstance(view, Gift) and view.expiry_task is not None:
-                view.expiry_task.cancel()
+        # Finish recording gifts that were already posted before the cog reloads.
+        await asyncio.gather(*tasks, *self.gift_record_tasks, return_exceptions=True)
 
     async def red_delete_data_for_user(self, *, requester: str, user_id: int) -> None:
         """Remove the user's saved gift scores from all guilds."""
@@ -351,6 +347,10 @@ class HolidayHunt(commands.Cog):
 
     async def resume(self):
         await self.bot.wait_until_ready()
+        for message_id, record in (await self.config.pending_gifts()).items():
+            channel = self.bot.get_partial_messageable(record['channel_id'])
+            message = channel.get_partial_message(int(message_id))
+            self.schedule_gift_cleanup(message, record['expires_at'])
         for guild in self.bot.guilds:
             if await self.config.guild(guild).enabled():
                 self.launch(guild)
@@ -383,7 +383,46 @@ class HolidayHunt(commands.Cog):
         kwargs = {'file':file} if file else {}
         message = await channel.send(embed=embed, view=view, **kwargs)
         self.views.add(view)
-        view.expiry_task = asyncio.create_task(view.expire(message))
+        expires_at = message.created_at.timestamp() + GIFT_LIFETIME
+        record_task = asyncio.create_task(self.record_gift(message.id, channel.id, expires_at))
+        self.gift_record_tasks.add(record_task)
+        record_task.add_done_callback(self.gift_record_tasks.discard)
+        self.schedule_gift_cleanup(message, expires_at, view=view, record_task=record_task)
+
+    async def record_gift(self, message_id, channel_id, expires_at):
+        try:
+            async with self.config.pending_gifts() as pending:
+                pending[str(message_id)] = {'channel_id': channel_id, 'expires_at': expires_at}
+        except Exception:
+            log.exception('Could not save cleanup record for gift message %s.', message_id)
+
+    def schedule_gift_cleanup(self, message, expires_at, *, view=None, record_task=None):
+        if message.id not in self.gift_cleanup_tasks:
+            self.gift_cleanup_tasks[message.id] = asyncio.create_task(
+                self.cleanup_gift(message, expires_at, view=view, record_task=record_task)
+            )
+
+    async def cleanup_gift(self, message, expires_at, *, view, record_task):
+        try:
+            if record_task is not None:
+                await asyncio.shield(record_task)
+            await asyncio.sleep(max(0, expires_at - time.time()))
+            if view is not None:
+                await view.close_for_expiry()
+            while True:
+                try:
+                    await message.delete()
+                except discord.NotFound:
+                    break
+                except (discord.HTTPException, OSError):
+                    log.warning('Could not delete expired gift message %s. Will retry.', message.id, exc_info=True)
+                    await asyncio.sleep(GIFT_CLEANUP_RETRY)
+                else:
+                    break
+            async with self.config.pending_gifts() as pending:
+                pending.pop(str(message.id), None)
+        finally:
+            self.gift_cleanup_tasks.pop(message.id, None)
 
     @staticmethod
     def resolve_gift_emoji(guild, value):
