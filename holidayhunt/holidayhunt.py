@@ -19,6 +19,7 @@ GIFT_NAME_LIMIT = 50
 GIFT_EMOJI_LIMIT = 64
 GIFT_SENDER_LIMIT = 50
 GIFT_MESSAGE_LIMIT = 1000
+GIFT_LIFETIME = 60
 DROP_CHANNEL_TYPES = [
     discord.ChannelType.text,
     discord.ChannelType.news,
@@ -245,7 +246,8 @@ class HolidayHuntAppearance(discord.ui.Modal, title='Gift appearance'):
 
 class Gift(discord.ui.View):
     def __init__(self, cog, name, emoji):
-        super().__init__(timeout=60)
+        # Use a fixed lifetime because Discord's view timeout resets on interactions.
+        super().__init__(timeout=None)
         self.cog = cog
         self.name = name
         self.emoji_text = str(emoji)
@@ -255,12 +257,13 @@ class Gift(discord.ui.View):
         if not isinstance(emoji, str):
             self.claim.emoji = emoji
         self.claimed = False
+        self.expired = False
         self.claim_lock = asyncio.Lock()
-        self.message = None
+        self.expiry_task = None
 
     @discord.ui.button(label='Unwrap Present', style=discord.ButtonStyle.green)
     async def claim(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.claim_lock.locked() or self.is_finished():
+        if self.claimed or self.expired or self.claim_lock.locked() or self.is_finished():
             await interaction.response.send_message(
                 'This gift is already being unwrapped or is no longer available.',
                 ephemeral=True,
@@ -290,8 +293,6 @@ class Gift(discord.ui.View):
             return
 
         self.claimed = True
-        self.stop()
-        self.cog.views.discard(self)
         button.disabled = True
         button.label = f'{self.label_prefix}{self.name} Claimed'
         embed = discord.Embed(title=f'{self.emoji_text} {rarity} {self.name}!', description=f'{interaction.user.mention} earned **{points} Christmas points!**', color=0x228B22)
@@ -302,18 +303,19 @@ class Gift(discord.ui.View):
             log.warning('Could not update claimed gift on message %s.', interaction.message.id, exc_info=True)
             await interaction.followup.send(f'You earned **{points} Christmas points!**', ephemeral=True)
 
-    async def on_timeout(self):
-        self.cog.views.discard(self)
+    async def expire(self, message):
+        await asyncio.sleep(GIFT_LIFETIME)
+        self.expired = True
         async with self.claim_lock:
-            if self.claimed:
-                return
-            if self.message:
-                try:
-                    await self.message.delete()
-                except discord.NotFound:
-                    pass
-                except discord.HTTPException:
-                    log.warning('Could not delete expired gift message %s.', self.message.id, exc_info=True)
+            try:
+                await message.delete()
+            except discord.NotFound:
+                pass
+            except discord.HTTPException:
+                log.warning('Could not delete expired gift message %s.', message.id, exc_info=True)
+            finally:
+                self.stop()
+                self.cog.views.discard(self)
 
 class HolidayHunt(commands.Cog):
     """Christmas gift hunt for The Gayborhood."""
@@ -336,6 +338,8 @@ class HolidayHunt(commands.Cog):
             task.cancel()
         for view in self.views:
             view.stop()
+            if isinstance(view, Gift) and view.expiry_task is not None:
+                view.expiry_task.cancel()
 
     async def red_delete_data_for_user(self, *, requester: str, user_id: int) -> None:
         """Remove the user's saved gift scores from all guilds."""
@@ -377,8 +381,9 @@ class HolidayHunt(commands.Cog):
         embed.set_footer(text='Ho Ho Homo • The Gayborhood')
         file = self.art(embed, 'gift_drop.gif')
         kwargs = {'file':file} if file else {}
-        view.message = await channel.send(embed=embed, view=view, **kwargs)
+        message = await channel.send(embed=embed, view=view, **kwargs)
         self.views.add(view)
+        view.expiry_task = asyncio.create_task(view.expire(message))
 
     @staticmethod
     def resolve_gift_emoji(guild, value):
