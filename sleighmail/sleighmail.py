@@ -264,7 +264,9 @@ class SleighMail(commands.Cog):
                     return
                 async with settings.cooldowns() as cooldowns:
                     cooldowns[sender] = now
-                await self.log_activity(guild, 'A letter was delivered directly.')
+                await self.log_activity(
+                    guild, 'A letter was delivered directly.', sender_id=interaction.user.id, letter=message,
+                )
                 await interaction.followup.send('Your letter was delivered anonymously.', ephemeral=True)
                 return
             if len(data['pending']) >= 200:
@@ -381,17 +383,36 @@ class SleighMail(commands.Cog):
     @staticmethod
     def logging_text(enabled):
         if enabled:
-            return 'Activity logging is on. Logs go to the configured staff review channel.'
+            return 'Activity logging is on. Sender and letter details are included in staff-only review channels.'
         return 'Activity logging is off.'
 
-    async def log_activity(self, guild, event):
+    async def can_log_letter_details(self, guild, review):
+        if not guild.chunked or review.permissions_for(guild.default_role).view_channel:
+            return False
+        mod_roles, admin_roles = await asyncio.gather(
+            self.bot.get_mod_role_ids(guild.id), self.bot.get_admin_role_ids(guild.id),
+        )
+        staff_roles = set(mod_roles).union(admin_roles)
+        return all(
+            member.id == guild.me.id
+            or member.guild_permissions.administrator
+            or member.guild_permissions.manage_guild
+            or any(role.id in staff_roles for role in member.roles)
+            for member in review.members
+        )
+
+    async def log_activity(self, guild, event, *, sender_id=None, letter=None):
         settings = self.config.guild(guild)
         try:
             if not await settings.logging_enabled():
                 return
             review = guild.get_channel((await settings.review()) or 0)
-            if isinstance(review, discord.TextChannel):
-                await review.send(f'**Sleigh Mail activity** · {event}', allowed_mentions=discord.AllowedMentions.none())
+            if not isinstance(review, discord.TextChannel):
+                return
+            content = f'**Sleigh Mail activity** · {event}'
+            if sender_id is not None and letter is not None and await self.can_log_letter_details(guild, review):
+                content += f'\n**Sender** <@{sender_id}> (`{sender_id}`)\n**Letter**\n>>> {letter}'
+            await review.send(content, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True)
         except Exception:
             log.warning('Could not send a Sleigh Mail activity log in guild %s.', guild.id, exc_info=True)
 
@@ -502,7 +523,9 @@ class SleighMail(commands.Cog):
                 return await ctx.send('Posting failed; letter remains pending.')
             async with settings.pending() as pending:
                 pending.pop(key, None)
-        await self.log_activity(ctx.guild, 'A letter was approved and delivered.')
+        await self.log_activity(
+            ctx.guild, 'A letter was approved and delivered.', sender_id=record['sender'], letter=record['message'],
+        )
         await ctx.send(f'Letter {key} delivered.{warning}')
 
     @staticmethod
@@ -613,7 +636,9 @@ class SleighMail(commands.Cog):
             async with settings.pending() as pending:
                 found = pending.pop(key, None)
         if found:
-            await self.log_activity(ctx.guild, 'A letter was rejected.')
+            await self.log_activity(
+                ctx.guild, 'A letter was rejected.', sender_id=found['sender'], letter=found['message'],
+            )
         await ctx.send('Letter rejected.' if found else 'Unknown letter.')
 
     async def red_delete_data_for_user(self, *, requester, user_id):
