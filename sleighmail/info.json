@@ -1,0 +1,1 @@
+{"name":"SleighMail","short":"Moderated anonymous holiday letters","description":"Secret Santa letters with staff approval.","requirements":[],"min_bot_version":"3.5.0","end_user_data_statement":"Stores pending letters, sender and recipient IDs, and submission timestamps. Staff review messages and public deliveries remain in Discord until deleted by staff."}
