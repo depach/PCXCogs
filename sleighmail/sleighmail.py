@@ -437,8 +437,8 @@ class SleighMail(commands.Cog):
                 attachment['file'] = discord.File(io.BytesIO(data), filename=filename)
         delivery = await inbox.send(
             content=(
-                f'Merry Christmas {recipient.mention}! 🎁\n\n'
-                "Special delivery from the North Pole! Now, who's Santa's favorite little ho-ho-ho?"
+                f'Merry Christmas {recipient.mention}! 🎄\n\n'
+                'Special delivery! Now, who’s Santa’s favorite little ho ho ho?'
             ),
             embed=embed, view=self.letter_buttons,
             allowed_mentions=discord.AllowedMentions(users=[recipient], roles=False, everyone=False, replied_user=False),
