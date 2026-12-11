@@ -213,12 +213,12 @@ class SleighMail(commands.Cog):
             )
         )
 
-    @commands.hybrid_command(name='secretletter')
+    @commands.hybrid_command(name='secretsanta')
     @commands.guild_only()
-    async def secretletter(self, ctx: commands.Context, recipient: discord.Member):
+    async def secretsanta(self, ctx: commands.Context, recipient: discord.Member):
         """Send a holiday letter using the slash command."""
         if not ctx.interaction:
-            await ctx.send('Use /secretletter to write privately.')
+            await ctx.send('Use /secretsanta to write privately.')
             return
         if recipient.bot or recipient.id == ctx.author.id:
             await ctx.interaction.response.send_message('Choose another human member.', ephemeral=True)
