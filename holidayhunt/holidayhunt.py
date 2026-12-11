@@ -408,7 +408,7 @@ class HolidayHunt(commands.Cog):
         self.views = {v for v in self.views if not v.is_finished()}
         view = Gift(self, name, emoji)
         embed = discord.Embed(
-            title=f'{emoji} {settings["gift_sender"]} dropped a {name}!',
+            title=f'{emoji} {settings["gift_sender"]} Dropped a {name}!',
             description=settings['gift_message'],
             color=0xB22222,
         )
