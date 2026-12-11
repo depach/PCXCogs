@@ -1,8 +1,27 @@
 import asyncio
+import io
 import time
 import secrets
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import discord
 from redbot.core import commands, Config
+from redbot.core.data_manager import cog_data_path
+
+
+THUMBNAIL_LIMIT = 512 * 1024
+
+
+def thumbnail_extension(data):
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'png'
+    if data.startswith(b'\xff\xd8\xff'):
+        return 'jpg'
+    if data.startswith((b'GIF87a', b'GIF89a')):
+        return 'gif'
+    if data.startswith(b'RIFF') and data[8:12] == b'WEBP':
+        return 'webp'
+    return None
 
 
 class SleighMailPanel(discord.ui.View):
@@ -104,6 +123,7 @@ class SleighMail(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self.thumbnail_dir = cog_data_path(self)
         self.config = Config.get_conf(self, identifier=726381940125, force_registration=True)
         self.config.register_guild(inbox=None, review=None, enabled=False, pending={}, cooldowns={})
         self.lock = asyncio.Lock()
@@ -244,6 +264,53 @@ class SleighMail(commands.Cog):
             settings['enabled'] = enabled
         return 'Sleigh Mail is open!' if enabled else 'New submissions are closed.'
 
+    def thumbnail_path(self, guild):
+        return self.thumbnail_dir / f'delivery-thumbnail-{guild.id}.image'
+
+    @sleighmail.command(name='thumbnail')
+    async def thumbnail(self, ctx, action: str = ''):
+        """Attach an image to set the delivery thumbnail, or use clear to remove it."""
+        path = self.thumbnail_path(ctx.guild)
+        attachments = ctx.message.attachments
+        if action.casefold() == 'clear' and not attachments:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                await ctx.send('I could not remove the saved thumbnail.')
+                return
+            await ctx.send('Delivery thumbnail cleared.')
+            return
+        if action or len(attachments) > 1:
+            await ctx.send(f'Attach one image to `{ctx.clean_prefix}sleighmail thumbnail` or use `{ctx.clean_prefix}sleighmail thumbnail clear`.')
+            return
+        if not attachments:
+            status = 'set' if path.is_file() else 'not set'
+            await ctx.send(f'The delivery thumbnail is {status}. Attach an image to this command to set it.')
+            return
+
+        attachment = attachments[0]
+        if attachment.size > THUMBNAIL_LIMIT:
+            await ctx.send('Use an image no larger than 512 KiB.')
+            return
+        try:
+            data = await attachment.read()
+        except (discord.HTTPException, OSError):
+            await ctx.send('I could not download that attachment. Try uploading it again.')
+            return
+        if len(data) > THUMBNAIL_LIMIT or thumbnail_extension(data) is None:
+            await ctx.send('Upload a PNG, JPEG, GIF, or WebP image no larger than 512 KiB.')
+            return
+
+        try:
+            with TemporaryDirectory(dir=self.thumbnail_dir) as directory:
+                temporary_path = Path(directory) / path.name
+                temporary_path.write_bytes(data)
+                temporary_path.replace(path)
+        except OSError:
+            await ctx.send('I could not save the thumbnail. Try again later.')
+            return
+        await ctx.send('Delivery thumbnail saved for this server.')
+
     @sleighmail.command(name='approve')
     async def approve(self, ctx, key: str):
         async with self.lock:
@@ -261,13 +328,32 @@ class SleighMail(commands.Cog):
             embed = discord.Embed(title='💌 You have Sleigh Mail!', description=record['message'], color=0xA83246)
             embed.add_field(name='To', value=recipient.mention)
             embed.set_footer(text='With love, your Secret Santa • The Gayborhood')
+            path = self.thumbnail_path(ctx.guild)
+            attachment = {}
+            thumbnail_warning = ''
             try:
-                await inbox.send(content=recipient.mention, embed=embed, allowed_mentions=discord.AllowedMentions(users=[recipient], roles=False, everyone=False, replied_user=False))
+                data = path.read_bytes()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                thumbnail_warning = ' The saved thumbnail could not be read.'
+            else:
+                extension = thumbnail_extension(data)
+                if extension is None:
+                    thumbnail_warning = ' The saved thumbnail is invalid.'
+                elif not inbox.permissions_for(ctx.me).attach_files:
+                    thumbnail_warning = ' I need Attach Files permission in the inbox to include the thumbnail.'
+                else:
+                    filename = f'sleighmail-thumbnail.{extension}'
+                    embed.set_thumbnail(url=f'attachment://{filename}')
+                    attachment['file'] = discord.File(io.BytesIO(data), filename=filename)
+            try:
+                await inbox.send(content=recipient.mention, embed=embed, allowed_mentions=discord.AllowedMentions(users=[recipient], roles=False, everyone=False, replied_user=False), **attachment)
             except discord.HTTPException:
                 return await ctx.send('Posting failed; letter remains pending.')
             async with settings.pending() as pending:
                 pending.pop(key, None)
-            await ctx.send(f'Letter {key} delivered.')
+            await ctx.send(f'Letter {key} delivered.{thumbnail_warning}')
 
     @sleighmail.command(name='reject')
     async def reject(self, ctx, key: str):
