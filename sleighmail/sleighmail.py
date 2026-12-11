@@ -28,7 +28,7 @@ def thumbnail_extension(data):
 
 
 class SleighMailPanel(discord.ui.View):
-    """Server settings for letter delivery and private review."""
+    """Server settings for letter delivery and staff review."""
 
     def __init__(self, cog):
         super().__init__(timeout=300)
@@ -36,19 +36,7 @@ class SleighMailPanel(discord.ui.View):
         self.message = None
 
     async def interaction_check(self, interaction):
-        guild = interaction.guild
-        user = interaction.user
-        if (
-            guild is not None
-            and isinstance(user, discord.Member)
-            and not await self.cog.bot.cog_disabled_in_guild(self.cog, guild)
-            and (
-                user.guild_permissions.manage_guild
-                or user.guild_permissions.administrator
-                or await self.cog.bot.is_owner(user)
-                or await self.cog.bot.is_admin(user)
-            )
-        ):
+        if await self.cog.can_manage(interaction):
             return True
         await interaction.response.send_message(
             'Only staff with access to Sleigh Mail settings can use this panel.', ephemeral=True,
@@ -75,9 +63,9 @@ class SleighMailPanel(discord.ui.View):
             await interaction.response.send_message('Select an available text channel.', ephemeral=True)
             return
         await interaction.response.defer()
-        error = await self.cog.set_channels(interaction.guild, **{setting: channel})
+        await self.cog.set_channels(interaction.guild, **{setting: channel})
         label = 'Inbox' if setting == 'inbox' else 'Staff review'
-        await self.refresh(interaction, error or f'{label} channel set to {channel.mention}.')
+        await self.refresh(interaction, f'{label} channel set to {channel.mention}.')
 
     @discord.ui.select(
         cls=discord.ui.ChannelSelect, channel_types=[discord.ChannelType.text, discord.ChannelType.news],
@@ -88,7 +76,7 @@ class SleighMailPanel(discord.ui.View):
 
     @discord.ui.select(
         cls=discord.ui.ChannelSelect, channel_types=[discord.ChannelType.text, discord.ChannelType.news],
-        placeholder='Set private staff review channel', row=1,
+        placeholder='Set staff review channel', row=1,
     )
     async def select_review(self, interaction, _select):
         await self.set_channel(interaction, 'review')
@@ -135,6 +123,35 @@ class LetterActions(discord.ui.View):
         await interaction.edit_original_response(content=result)
 
 
+class StaffReviewActions(discord.ui.View):
+    def __init__(self, cog):
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    async def interaction_check(self, interaction):
+        if await self.cog.can_manage(interaction):
+            return True
+        await interaction.response.send_message('Only Sleigh Mail staff can use this control.', ephemeral=True)
+        return False
+
+    @discord.ui.button(label='View Letter', custom_id='sleighmail:review', style=discord.ButtonStyle.secondary)
+    async def review_letter(self, interaction, _button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.cog.show_review_letter(interaction)
+
+    @discord.ui.button(label='View Reports', custom_id='sleighmail:reports', style=discord.ButtonStyle.secondary)
+    async def view_reports(self, interaction, _button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        settings = self.cog.config.guild(interaction.guild)
+        if interaction.channel_id != await settings.review():
+            await interaction.edit_original_response(content='Use the configured review channel.')
+            return
+        first, *rest = await self.cog.report_pages(settings)
+        await interaction.edit_original_response(content=first)
+        for page in rest:
+            await interaction.followup.send(page, ephemeral=True)
+
+
 class LetterModal(discord.ui.Modal, title='Write a Secret Santa letter'):
     letter = discord.ui.TextInput(label='Your holiday message', style=discord.TextStyle.paragraph, max_length=1500)
 
@@ -164,17 +181,37 @@ class SleighMail(commands.Cog):
         # Render the buttons without registering a separate view for every letter.
         self.letter_buttons = LetterActions(self)
         self.letter_buttons.stop()
+        self.staff_actions = StaffReviewActions(self)
+        self.review_button = StaffReviewActions(self)
+        self.review_button.remove_item(self.review_button.view_reports)
+        self.review_button.stop()
+        self.reports_button = StaffReviewActions(self)
+        self.reports_button.remove_item(self.reports_button.review_letter)
+        self.reports_button.stop()
 
     async def cog_load(self):
         self.bot.add_view(self.letter_actions)
+        self.bot.add_view(self.staff_actions)
 
     def cog_unload(self):
         self.letter_actions.stop()
+        self.staff_actions.stop()
         for panel in self.panels:
             panel.stop()
 
-    def private_channel(self, channel, guild):
-        return isinstance(channel, discord.TextChannel) and not channel.permissions_for(guild.default_role).view_channel and all(not channel.permissions_for(m).view_channel or m.bot or m.guild_permissions.administrator or m.guild_permissions.manage_guild for m in channel.members)
+    async def can_manage(self, interaction):
+        guild, user = interaction.guild, interaction.user
+        return (
+            guild is not None
+            and isinstance(user, discord.Member)
+            and not await self.bot.cog_disabled_in_guild(self, guild)
+            and (
+                user.guild_permissions.manage_guild
+                or user.guild_permissions.administrator
+                or await self.bot.is_owner(user)
+                or await self.bot.is_admin(user)
+            )
+        )
 
     @commands.hybrid_command(name='secretletter')
     @commands.guild_only()
@@ -202,7 +239,7 @@ class SleighMail(commands.Cog):
             data = await settings.all()
             review = guild.get_channel(data['review'] or 0)
             inbox = guild.get_channel(data['inbox'] or 0)
-            if not data['enabled'] or not self.private_channel(review, guild) or not isinstance(inbox, discord.TextChannel) or review == inbox:
+            if not data['enabled'] or not isinstance(review, discord.TextChannel) or not isinstance(inbox, discord.TextChannel):
                 await interaction.followup.send('Mail is unavailable. Contact staff.', ephemeral=True)
                 return
             now = time.time()
@@ -228,22 +265,40 @@ class SleighMail(commands.Cog):
                 return
             key = secrets.token_hex(6)
             record = dict(sender=interaction.user.id, recipient=recipient.id, message=message, created=now)
-            embed = discord.Embed(title=f'Letter {key} — staff review', description=message, color=0xA83246)
-            embed.add_field(name='Sender (private)', value=f'<@{sender}> ({sender})', inline=False)
-            embed.add_field(name='Recipient', value=f'<@{recipient.id}>', inline=False)
-            embed.set_footer(text=f'Use sleighmail approve {key} or sleighmail reject {key} with your bot prefix.')
             async with settings.pending() as pending:
                 pending[key] = record
             try:
-                await review.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+                notice = await review.send(
+                    f'Sleigh Mail letter `{key}` is awaiting staff review.',
+                    view=self.review_button, allowed_mentions=discord.AllowedMentions.none(),
+                )
             except discord.HTTPException:
                 async with settings.pending() as pending:
                     pending.pop(key, None)
                 await interaction.followup.send('Delivery failed. Please try later.', ephemeral=True)
                 return
+            async with settings.pending() as pending:
+                pending[key]['review_message'] = notice.id
             async with settings.cooldowns() as cooldowns:
                 cooldowns[sender] = now
             await interaction.followup.send('Your letter is awaiting staff approval. Your identity is visible to authorized staff only.', ephemeral=True)
+
+    async def show_review_letter(self, interaction):
+        settings = self.config.guild(interaction.guild)
+        if interaction.channel_id != await settings.review():
+            await interaction.edit_original_response(content='Use the configured review channel.')
+            return
+        for key, record in (await settings.pending()).items():
+            if record.get('review_message') == interaction.message.id:
+                embed = discord.Embed(
+                    title=f'Letter {key} — staff review', description=record['message'], color=0xA83246,
+                )
+                embed.add_field(name='Sender', value=f'<@{record["sender"]}>', inline=False)
+                embed.add_field(name='Recipient', value=f'<@{record["recipient"]}>', inline=False)
+                embed.set_footer(text=f'Use sleighmail approve {key} or sleighmail reject {key} with your bot prefix.')
+                await interaction.edit_original_response(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+                return
+        await interaction.edit_original_response(content='This letter is no longer pending.')
 
     @commands.group(name='sleighmail')
     @commands.guild_only()
@@ -277,7 +332,7 @@ class SleighMail(commands.Cog):
             f'**Submissions** {status}\n'
             f'**Staff approval** {"Required" if require_approval else "Off"}\n'
             f'**Delivery inbox** {inbox_text}\n'
-            f'**Private staff review** {review_text}'
+            f'**Staff review** {review_text}'
         )
 
     @sleighmail.command(name='approval')
@@ -300,21 +355,16 @@ class SleighMail(commands.Cog):
 
     @sleighmail.command(name='setup')
     async def configure(self, ctx, inbox: discord.TextChannel, review: discord.TextChannel):
-        """Set the delivery inbox and private staff review channel."""
-        error = await self.set_channels(ctx.guild, inbox=inbox, review=review)
-        await ctx.send(error or 'Channels configured. Use sleighmail open to enable submissions.')
+        """Set the delivery inbox and staff review channel."""
+        await self.set_channels(ctx.guild, inbox=inbox, review=review)
+        await ctx.send('Channels configured. Use sleighmail open to enable submissions.')
 
     async def set_channels(self, guild, *, inbox=None, review=None):
         async with self.lock, self.config.guild(guild).all() as settings:
-            inbox_id = inbox.id if inbox is not None else settings['inbox']
-            review_id = review.id if review is not None else settings['review']
-            if inbox_id is not None and inbox_id == review_id:
-                return 'Use separate channels for delivery and staff review.'
-            if review is not None and not self.private_channel(review, guild):
-                return 'Use a private review channel visible only to administrators or Manage Server staff.'
-            settings['inbox'] = inbox_id
-            settings['review'] = review_id
-        return None
+            if inbox is not None:
+                settings['inbox'] = inbox.id
+            if review is not None:
+                settings['review'] = review.id
 
     @sleighmail.command(name='open')
     async def open_mail(self, ctx):
@@ -331,8 +381,8 @@ class SleighMail(commands.Cog):
             if enabled:
                 inbox = guild.get_channel(settings['inbox'] or 0)
                 review = guild.get_channel(settings['review'] or 0)
-                if not isinstance(inbox, discord.TextChannel) or not self.private_channel(review, guild) or inbox == review:
-                    return 'Set a delivery inbox and a separate private staff review channel before opening submissions.'
+                if not isinstance(inbox, discord.TextChannel) or not isinstance(review, discord.TextChannel):
+                    return 'Set the delivery inbox and staff review channel before opening submissions.'
             settings['enabled'] = enabled
         return 'Sleigh Mail is open!' if enabled else 'New submissions are closed.'
 
@@ -388,11 +438,11 @@ class SleighMail(commands.Cog):
         async with self.lock:
             settings = self.config.guild(ctx.guild)
             data = await settings.all()
-            if ctx.channel.id != data['review'] or not self.private_channel(ctx.channel, ctx.guild):
-                return await ctx.send('Use the private review channel.')
+            if ctx.channel.id != data['review']:
+                return await ctx.send('Use the configured review channel.')
             record = data['pending'].get(key)
             inbox = ctx.guild.get_channel(data['inbox'] or 0)
-            if not record or not isinstance(inbox, discord.TextChannel) or inbox == ctx.channel:
+            if not record or not isinstance(inbox, discord.TextChannel):
                 return await ctx.send('Unknown letter or invalid inbox.')
             recipient = ctx.guild.get_member(record['recipient'])
             if not recipient:
@@ -479,19 +529,22 @@ class SleighMail(commands.Cog):
             async with settings.delivered() as delivered:
                 delivered[message_id]['reported_at'] = time.time()
             review = guild.get_channel((await settings.review()) or 0)
-            if self.private_channel(review, guild) and review.id != message.channel.id:
+            if isinstance(review, discord.TextChannel):
                 try:
-                    await review.send('A Sleigh Mail letter was reported. Use the `sleighmail reports` command to view the report list.')
+                    await review.send('A Sleigh Mail letter was reported.', view=self.reports_button)
                 except discord.HTTPException:
                     log.warning('Could not notify staff of a Sleigh Mail report in guild %s.', guild.id)
             return 'Your report was saved for staff review.'
 
     @sleighmail.command(name='reports')
     async def reports(self, ctx):
-        """List reported delivery references in the private review channel."""
+        """Open the staff report list from the configured review channel."""
         settings = self.config.guild(ctx.guild)
-        if ctx.channel.id != await settings.review() or not self.private_channel(ctx.channel, ctx.guild):
-            return await ctx.send('Use the private review channel.')
+        if ctx.channel.id != await settings.review():
+            return await ctx.send('Use the configured review channel.')
+        await ctx.send('Use the button to open the staff report list.', view=self.reports_button)
+
+    async def report_pages(self, settings):
         records = await settings.delivered()
         reports = sorted(
             ((message_id, record) for message_id, record in records.items() if record['reported_at'] is not None),
@@ -502,16 +555,15 @@ class SleighMail(commands.Cog):
             for message_id, record in reports
         ]
         if not rows:
-            return await ctx.send('No letters have been reported.')
-        for page in pagify('**Sleigh Mail reports**\n' + '\n'.join(rows)):
-            await ctx.send(page)
+            return ['No letters have been reported.']
+        return list(pagify('**Sleigh Mail reports**\n' + '\n'.join(rows)))
 
     @sleighmail.command(name='reject')
     async def reject(self, ctx, key: str):
         async with self.lock:
             settings = self.config.guild(ctx.guild)
-            if ctx.channel.id != await settings.review() or not self.private_channel(ctx.channel, ctx.guild):
-                return await ctx.send('Use the private review channel.')
+            if ctx.channel.id != await settings.review():
+                return await ctx.send('Use the configured review channel.')
             async with settings.pending() as pending:
                 found = pending.pop(key, None)
             await ctx.send('Letter rejected.' if found else 'Unknown letter.')
