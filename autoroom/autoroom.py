@@ -581,9 +581,11 @@ class AutoRoom(
             )
 
         room_chat = new_legacy_text_channel or new_voice_channel
-        if autoroom_source_config["room_type"] != "server":
+        room_type = autoroom_source_config["room_type"]
+        if room_type != "server":
+            access = {"public": "allow", "locked": "lock", "private": "deny"}[room_type]
             with suppress(Exception):
-                await room_chat.send("**Room Mode**", view=self.autoroom_mode_panel)
+                await room_chat.send("**Room Mode**", view=AutoRoomModePanel(self, access))
             with suppress(Exception):
                 await room_chat.send(
                     "**More Settings**",

@@ -2,6 +2,7 @@
 
 import datetime
 from abc import ABC
+from contextlib import suppress
 from typing import Any
 
 import discord
@@ -17,18 +18,17 @@ MAX_CHANNEL_NAME_LENGTH = 100
 class AutoRoomModePanel(discord.ui.View):
     """Persistent room-access control posted in owner-managed AutoRooms."""
 
-    def __init__(self, cog: Any) -> None:
+    def __init__(self, cog: Any, access: str | None = None) -> None:
         super().__init__(timeout=None)
         self.cog = cog
+        self.access_select.options = [
+            discord.SelectOption(label=label, value=value, default=value == access)
+            for label, value in (("Public", "allow"), ("Locked", "lock"), ("Private", "deny"))
+        ]
 
     @discord.ui.select(
         custom_id="autoroom:access",
         placeholder="Change room access",
-        options=[
-            discord.SelectOption(label="Public", value="allow"),
-            discord.SelectOption(label="Locked", value="lock"),
-            discord.SelectOption(label="Private", value="deny"),
-        ],
     )
     async def access_select(
         self, interaction: discord.Interaction, select: discord.ui.Select
@@ -664,6 +664,10 @@ class AutoRoomCommands(MixinMeta, ABC):
             await interaction.edit_original_response(content=message)
             return
 
+        if interaction.message:
+            with suppress(discord.HTTPException):
+                await interaction.message.edit(view=AutoRoomModePanel(self, access))
+
         access_name = {"allow": "public", "lock": "locked", "deny": "private"}[
             access
         ]
@@ -731,16 +735,22 @@ class AutoRoomCommands(MixinMeta, ABC):
             await interaction.edit_original_response(content=message)
             return
 
+        prefixes = await self.bot.get_valid_prefixes(interaction.guild)
+        bot_id = self.bot.user.id
+        mention_prefixes = (f"<@{bot_id}> ", f"<@!{bot_id}> ")
+        prefix = next((value for value in prefixes if value not in mention_prefixes), prefixes[0])
+        command = f"{prefix}autoroom"
+
         await interaction.edit_original_response(
             content=(
                 "**AutoRoom commands**\n"
-                "`.autoroom settings` - View room access and settings.\n"
-                "`.autoroom name <name>` - Rename the room.\n"
-                "`.autoroom bitrate <kbps>` - Change the bitrate.\n"
-                "`.autoroom users <limit>` - Set the user limit (0 removes it).\n"
-                "`.autoroom public` / `.autoroom locked` / `.autoroom private` - Change room access.\n"
-                "`.autoroom allow <member or role>` - Allow someone into the room.\n"
-                "`.autoroom deny <member or role>` - Deny someone from the room."
+                f"`{command} settings` - View room access and settings.\n"
+                f"`{command} name <name>` - Rename the room.\n"
+                f"`{command} bitrate <kbps>` - Change the bitrate.\n"
+                f"`{command} users <limit>` - Set the user limit (0 removes it).\n"
+                f"`{command} public` / `{command} locked` / `{command} private` - Change room access.\n"
+                f"`{command} allow <member or role>` - Allow someone into the room.\n"
+                f"`{command} deny <member or role>` - Deny someone from the room."
             )
         )
 
