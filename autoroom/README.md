@@ -67,8 +67,8 @@ Use `.autoroomset modify` to change a configured source. `<source>` is its voice
 | `.autoroomset modify permissions allow <source> <role>` | Allow a role in new rooms and enable role mode. |
 | `.autoroomset modify permissions deny <source> <role>` | Deny a role in new rooms and enable role mode. |
 | `.autoroomset modify permissions remove <source> <role>` | Remove a role from both role lists. |
-| `.autoroomset modify text set <source> <message>` | Set a template message sent to each new room's chat. |
-| `.autoroomset modify text disable <source>` | Disable the custom message. The built-in command guide remains enabled. |
+| `.autoroomset modify text set <source> <message>` | Set the intro shown above the controls in new rooms. |
+| `.autoroomset modify text disable <source>` | Disable the intro for new rooms. |
 | `.autoroomset modify specialperms ownermodify <source>` | Toggle the owner's native Manage Channels permission. |
 | `.autoroomset modify specialperms sendmessage <source>` | Toggle sending messages in the built-in voice-channel chat. |
 | `.autoroomset modify legacytextchannel enable\|disable <source>` | Create or stop creating a separate text channel with each room. |
@@ -109,5 +109,7 @@ Templates support `if`/`elif`/`else`/`endif` statements and `lower`/`upper` filt
 ```text
 {{username}}'s Room{% if dupenum > 1 %} ({{dupenum}}){% endif %}
 ```
+
+Red admins and mods can set the intro for a source with `.autoroomintro <source> <message>`. New owner-managed rooms use the default welcome message unless the source has a custom intro or the intro is disabled.
 
 The same template syntax is available for the custom room-chat message and legacy text-channel topic. The message template also supports `{{mention}}` for the room owner's mention.

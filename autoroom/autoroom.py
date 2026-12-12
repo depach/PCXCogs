@@ -21,6 +21,16 @@ from .pcx_lib import Perms, SettingDisplay
 from .pcx_template import Template
 
 
+DEFAULT_ROOM_INTRO = (
+    "Welcome {{mention}} to your custom VC!\n\n"
+    "Usual server rules for the VC category apply here\n"
+    "Private and Locked rooms can still be viewed or joined by Mods / Admins "
+    "and we reserve the right to check that rules are being followed.\n\n"
+    "The Allow rules won't be able to override the main category rules\n"
+    "eg. Level 15 access etc."
+)
+
+
 class CompositeMetaClass(type(commands.Cog), type(ABC)):
     """Allows the metaclass used for proper type detection to coexist with discord.py's metaclass."""
 
@@ -585,6 +595,20 @@ class AutoRoom(
             )
 
         room_chat = new_legacy_text_channel or new_voice_channel
+        intro = autoroom_source_config["text_channel_hint"]
+        if intro is None and room_type != "server":
+            intro = DEFAULT_ROOM_INTRO
+        if intro:
+            with suppress(Exception):
+                message = (await self.template.render(intro, self.get_template_data(member))).strip()
+                if message:
+                    await room_chat.send(
+                        message[:2000],
+                        allowed_mentions=discord.AllowedMentions(
+                            everyone=False, roles=False, users=[member]
+                        ),
+                    )
+
         if room_type != "server":
             with suppress(Exception):
                 await room_chat.send("**Room Mode**", view=AutoRoomModePanel(self, access))
@@ -594,15 +618,6 @@ class AutoRoom(
                     view=self.autoroom_settings_panel,
                 )
 
-        # Send text chat hint if enabled
-        if autoroom_source_config["text_channel_hint"]:
-            with suppress(Exception):
-                hint = await self.template.render(
-                    autoroom_source_config["text_channel_hint"],
-                    self.get_template_data(member),
-                )
-                if hint:
-                    await room_chat.send(hint[:2000].strip())
 
     @staticmethod
     async def _process_autoroom_delete(
