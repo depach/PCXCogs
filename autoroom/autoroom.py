@@ -21,6 +21,16 @@ from .pcx_lib import Perms, SettingDisplay
 from .pcx_template import Template
 
 
+DEFAULT_ROOM_INTRO = (
+    "Welcome {{mention}} to your custom VC!\n\n"
+    "Usual server rules for the VC category apply here\n"
+    "Private and Locked rooms can still be viewed or joined by Mods / Admins "
+    "and we reserve the right to check that rules are being followed.\n\n"
+    "The Allow rules won't be able to override the main category rules\n"
+    "eg. Level 15 access etc."
+)
+
+
 class CompositeMetaClass(type(commands.Cog), type(ABC)):
     """Allows the metaclass used for proper type detection to coexist with discord.py's metaclass."""
 
@@ -67,8 +77,9 @@ class AutoRoom(
         "perm_owner_manage_channels": True,
         "perm_send_messages": True,
     }
-    default_channel_settings: ClassVar[dict[str, int | list[int] | None]] = {
+    default_channel_settings: ClassVar[dict[str, int | str | list[int] | None]] = {
         "source_channel": None,
+        "room_mode": None,
         "owner": None,
         "associated_text_channel": None,
         "denied": [],
@@ -527,7 +538,10 @@ class AutoRoom(
         await self.config.channel(new_voice_channel).source_channel.set(
             autoroom_source.id
         )
-        if autoroom_source_config["room_type"] != "server":
+        room_type = autoroom_source_config["room_type"]
+        if room_type != "server":
+            access = {"public": "allow", "locked": "lock", "private": "deny"}[room_type]
+            await self.config.channel(new_voice_channel).room_mode.set(access)
             await self.config.channel(new_voice_channel).owner.set(member.id)
         try:
             await member.move_to(
@@ -581,24 +595,29 @@ class AutoRoom(
             )
 
         room_chat = new_legacy_text_channel or new_voice_channel
-        if autoroom_source_config["room_type"] != "server":
+        intro = autoroom_source_config["text_channel_hint"]
+        if intro is None and room_type != "server":
+            intro = DEFAULT_ROOM_INTRO
+        if intro:
             with suppress(Exception):
-                await room_chat.send("**Room Mode**", view=self.autoroom_mode_panel)
+                message = (await self.template.render(intro, self.get_template_data(member))).strip()
+                if message:
+                    await room_chat.send(
+                        message[:2000],
+                        allowed_mentions=discord.AllowedMentions(
+                            everyone=False, roles=False, users=[member]
+                        ),
+                    )
+
+        if room_type != "server":
+            with suppress(Exception):
+                await room_chat.send("**Room Mode**", view=AutoRoomModePanel(self, access))
             with suppress(Exception):
                 await room_chat.send(
                     "**More Settings**",
                     view=self.autoroom_settings_panel,
                 )
 
-        # Send text chat hint if enabled
-        if autoroom_source_config["text_channel_hint"]:
-            with suppress(Exception):
-                hint = await self.template.render(
-                    autoroom_source_config["text_channel_hint"],
-                    self.get_template_data(member),
-                )
-                if hint:
-                    await room_chat.send(hint[:2000].strip())
 
     @staticmethod
     async def _process_autoroom_delete(

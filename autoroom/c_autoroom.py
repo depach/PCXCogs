@@ -2,6 +2,7 @@
 
 import datetime
 from abc import ABC
+from contextlib import suppress
 from typing import Any
 
 import discord
@@ -12,23 +13,23 @@ from .abc import MixinMeta
 from .pcx_lib import Perms, SettingDisplay, delete
 
 MAX_CHANNEL_NAME_LENGTH = 100
+ROOM_MODES = {"allow": "Public", "lock": "Locked", "deny": "Private"}
 
 
 class AutoRoomModePanel(discord.ui.View):
     """Persistent room-access control posted in owner-managed AutoRooms."""
 
-    def __init__(self, cog: Any) -> None:
+    def __init__(self, cog: Any, access: str | None = None) -> None:
         super().__init__(timeout=None)
         self.cog = cog
+        self.access_select.options = [
+            discord.SelectOption(label=label, value=value, default=value == access)
+            for value, label in ROOM_MODES.items()
+        ]
 
     @discord.ui.select(
         custom_id="autoroom:access",
         placeholder="Change room access",
-        options=[
-            discord.SelectOption(label="Public", value="allow"),
-            discord.SelectOption(label="Locked", value="lock"),
-            discord.SelectOption(label="Private", value="deny"),
-        ],
     )
     async def access_select(
         self, interaction: discord.Interaction, select: discord.ui.Select
@@ -141,6 +142,8 @@ class AutoRoomCommands(MixinMeta, ABC):
             return
 
         room_settings = SettingDisplay("Room Settings")
+        if autoroom_info["owner"]:
+            room_settings.add("Room Mode", ROOM_MODES.get(autoroom_info["room_mode"], "Unknown"))
         owner = ctx.guild.get_member(autoroom_info["owner"])
         if owner:
             room_settings.add(
@@ -474,12 +477,6 @@ class AutoRoomCommands(MixinMeta, ABC):
                 "no longer exists. Because of that, I can no longer modify this AutoRoom.",
             )
 
-        # Gather member roles and determine the lowest ranked member role
-        member_roles = self.get_member_roles(source_channel)
-        lowest_member_role = 999999999999
-        for role in member_roles:
-            lowest_member_role = min(lowest_member_role, role.position)
-
         asc = await self.get_autoroom_source_config(source_channel)
         if not asc:
             return (
@@ -487,6 +484,9 @@ class AutoRoomCommands(MixinMeta, ABC):
                 "it seems like the AutoRoom Source this AutoRoom was made from "
                 "no longer exists. Because of that, I can no longer modify this AutoRoom.",
             )
+
+        roles_mode = asc["permission_mode"] == "roles"
+        member_roles = [] if roles_mode else self.get_member_roles(source_channel)
 
         protected_roles = await self.get_bot_roles(guild)
         if await self.config.guild(guild).mod_access():
@@ -498,23 +498,41 @@ class AutoRoomCommands(MixinMeta, ABC):
 
         denied_message = ""
         to_modify = [member_or_role]
+        update_role_access = member_or_role is None and roles_mode
         if not member_or_role:
-            # Public/locked/private command
-            to_modify = member_roles or [source_channel.guild.default_role]
-            if access in ("deny", "lock") and asc["permission_mode"] == "roles":
+            to_modify = [guild.default_role]
+            if not update_role_access and member_roles:
+                to_modify = member_roles
+            if update_role_access and access != "allow":
+                reset_allow = dict.fromkeys(asc["perms"]["allow"])
                 for role_id in asc["role_access_allow"]:
                     role = guild.get_role(role_id)
                     if role and role not in protected_roles:
-                        perms.update(
-                            role,
-                            {permission: None for permission in asc["perms"]["allow"]},
-                        )
+                        perms.update(role, reset_allow)
             if access != "allow":
                 for member in autoroom_channel.members:
                     perms.update(member, asc["perms"]["allow"])
         elif access == "allow":
-            # If we are allowing a bot role, allow it
-            if isinstance(
+            if roles_mode:
+                target_roles = (
+                    member_or_role.roles
+                    if isinstance(member_or_role, discord.Member)
+                    else [member_or_role]
+                )
+                default_role_id = guild.default_role.id
+                target_role_ids = {role.id for role in target_roles} - {default_role_id}
+                allowed_roles = set(asc["role_access_allow"])
+                allowed_roles.update(role.id for role in protected_roles)
+                denied_roles = set(asc["role_access_deny"])
+
+                # An explicit role allow takes precedence over the @everyone rule.
+                if not target_role_ids.intersection(allowed_roles) and (
+                    default_role_id in denied_roles
+                    or target_role_ids.intersection(denied_roles)
+                ):
+                    denied_message = "the configured AutoRoom role rules don't allow this target."
+            # In Clone mode, retain the source channel eligibility checks.
+            elif isinstance(
                 member_or_role, discord.Role
             ) and member_or_role in await self.get_bot_roles(guild):
                 pass
@@ -540,7 +558,7 @@ class AutoRoomCommands(MixinMeta, ABC):
             elif (
                 isinstance(member_or_role, discord.Role)
                 and member_roles
-                and member_or_role.position < lowest_member_role
+                and member_or_role.position < min(role.position for role in member_roles)
             ):
                 denied_message = "this AutoRoom is using member roles, so I can't allow a lower hierarchy role."
         # Deny a specific user
@@ -593,11 +611,20 @@ class AutoRoomCommands(MixinMeta, ABC):
                         denied_users.append(target.id)
                     elif access == "allow" and target.id in denied_users:
                         denied_users.remove(target.id)
+        if update_role_access and access == "allow":
+            # Apply configured rules after the base access, including any @everyone rule.
+            for rule in ("allow", "deny"):
+                for role_id in asc[f"role_access_{rule}"]:
+                    role = guild.get_role(role_id)
+                    if role and role not in protected_roles:
+                        perms.update(role, asc["perms"][rule])
         if perms.modified:
             await autoroom_channel.edit(
                 overwrites=perms.overwrites or {},
                 reason="AutoRoom: Permission change",
             )
+        if member_or_role is None:
+            await self.config.channel(autoroom_channel).room_mode.set(access)
         if access == "deny" and member_or_role is not None:
             if autoroom_channel.permissions_for(guild.me).move_members:
                 for member in autoroom_channel.members:
@@ -657,9 +684,11 @@ class AutoRoomCommands(MixinMeta, ABC):
             await interaction.edit_original_response(content=message)
             return
 
-        access_name = {"allow": "public", "lock": "locked", "deny": "private"}[
-            access
-        ]
+        if interaction.message:
+            with suppress(discord.HTTPException):
+                await interaction.message.edit(view=AutoRoomModePanel(self, access))
+
+        access_name = ROOM_MODES[access].lower()
         await interaction.edit_original_response(
             content=f"Room access changed to **{access_name}**."
         )
@@ -724,23 +753,29 @@ class AutoRoomCommands(MixinMeta, ABC):
             await interaction.edit_original_response(content=message)
             return
 
+        prefixes = await self.bot.get_valid_prefixes(interaction.guild)
+        bot_id = self.bot.user.id
+        mention_prefixes = (f"<@{bot_id}> ", f"<@!{bot_id}> ")
+        prefix = next((value for value in prefixes if value not in mention_prefixes), prefixes[0])
+        command = f"{prefix}autoroom"
+
         await interaction.edit_original_response(
             content=(
                 "**AutoRoom commands**\n"
-                "`.autoroom settings` - View room access and settings.\n"
-                "`.autoroom name <name>` - Rename the room.\n"
-                "`.autoroom bitrate <kbps>` - Change the bitrate.\n"
-                "`.autoroom users <limit>` - Set the user limit (0 removes it).\n"
-                "`.autoroom public` / `.autoroom locked` / `.autoroom private` - Change room access.\n"
-                "`.autoroom allow <member or role>` - Allow someone into the room.\n"
-                "`.autoroom deny <member or role>` - Deny someone from the room."
+                f"`{command} settings` - View room access and settings.\n"
+                f"`{command} name <name>` - Rename the room.\n"
+                f"`{command} bitrate <kbps>` - Change the bitrate.\n"
+                f"`{command} users <limit>` - Set the user limit (0 removes it).\n"
+                f"`{command} public` / `{command} locked` / `{command} private` - Change room access.\n"
+                f"`{command} allow <member or role>` - Allow someone into the room.\n"
+                f"`{command} deny <member or role>` - Deny someone from the room."
             )
         )
 
     async def _panel_show_settings(self, interaction: discord.Interaction) -> None:
         """Show a concise private snapshot of the current room settings."""
         await interaction.response.defer(ephemeral=True, thinking=True)
-        autoroom_channel, _autoroom_info, message = await self._get_panel_autoroom(
+        autoroom_channel, autoroom_info, message = await self._get_panel_autoroom(
             interaction
         )
         if message:
@@ -750,6 +785,7 @@ class AutoRoomCommands(MixinMeta, ABC):
         settings = SettingDisplay("Room Settings")
         settings.add("Owner", interaction.user.display_name)
         settings.add("Name", autoroom_channel.name)
+        settings.add("Room Mode", ROOM_MODES.get(autoroom_info["room_mode"], "Unknown"))
         settings.add(
             "Access",
             self._get_autoroom_type(

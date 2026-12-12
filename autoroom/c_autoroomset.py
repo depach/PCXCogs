@@ -800,6 +800,19 @@ class AutoRoomSetCommands(MixinMeta, ABC):
     ) -> None:
         """Configure sending an introductory message to the AutoRoom text channel."""
 
+    @commands.command()
+    @commands.guild_only()
+    @checks.mod_or_permissions(manage_guild=True)
+    async def autoroomintro(
+        self,
+        ctx: commands.Context,
+        autoroom_source: discord.VoiceChannel,
+        *,
+        message: str,
+    ) -> None:
+        """Set a source's room intro. Use {{mention}} to mention the room owner."""
+        await ctx.invoke(self.modify_text_set, autoroom_source, hint_text=message)
+
     @modify_text.command(name="set")
     async def modify_text_set(
         self,
@@ -849,7 +862,8 @@ class AutoRoomSetCommands(MixinMeta, ABC):
                     f"New AutoRooms created by **{autoroom_source.mention}** will have the following message sent in them:"
                     "\n\n"
                     f"{hint_text_formatted[:1900]}"
-                )
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
             )
         else:
             await ctx.send(
@@ -870,7 +884,7 @@ class AutoRoomSetCommands(MixinMeta, ABC):
         if await self.get_autoroom_source_config(autoroom_source):
             await self.config.custom(
                 "AUTOROOM_SOURCE", str(ctx.guild.id), str(autoroom_source.id)
-            ).text_channel_hint.clear()
+            ).text_channel_hint.set("")
             await ctx.send(
                 success(
                     f"New AutoRooms created by **{autoroom_source.mention}** will no longer have a message sent in them."
