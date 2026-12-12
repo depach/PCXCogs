@@ -498,23 +498,17 @@ class AutoRoomCommands(MixinMeta, ABC):
 
         denied_message = ""
         to_modify = [member_or_role]
+        update_role_access = member_or_role is None and asc["permission_mode"] == "roles"
         if not member_or_role:
-            if asc["permission_mode"] == "roles":
-                to_modify = [guild.default_role]
-                allowed_permissions = asc["perms"]["allow"]
-                if access != "allow":
-                    allowed_permissions = dict.fromkeys(allowed_permissions)
+            to_modify = [guild.default_role]
+            if not update_role_access and member_roles:
+                to_modify = member_roles
+            if update_role_access and access != "allow":
+                reset_allow = dict.fromkeys(asc["perms"]["allow"])
                 for role_id in asc["role_access_allow"]:
                     role = guild.get_role(role_id)
                     if role and role not in protected_roles:
-                        perms.update(role, allowed_permissions)
-                if access == "allow":
-                    for role_id in asc["role_access_deny"]:
-                        role = guild.get_role(role_id)
-                        if role and role not in protected_roles:
-                            perms.update(role, asc["perms"]["deny"])
-            else:
-                to_modify = member_roles or [guild.default_role]
+                        perms.update(role, reset_allow)
             if access != "allow":
                 for member in autoroom_channel.members:
                     perms.update(member, asc["perms"]["allow"])
@@ -599,6 +593,13 @@ class AutoRoomCommands(MixinMeta, ABC):
                         denied_users.append(target.id)
                     elif access == "allow" and target.id in denied_users:
                         denied_users.remove(target.id)
+        if update_role_access and access == "allow":
+            # Apply configured rules after the base access, including any @everyone rule.
+            for rule in ("allow", "deny"):
+                for role_id in asc[f"role_access_{rule}"]:
+                    role = guild.get_role(role_id)
+                    if role and role not in protected_roles:
+                        perms.update(role, asc["perms"][rule])
         if perms.modified:
             await autoroom_channel.edit(
                 overwrites=perms.overwrites or {},
