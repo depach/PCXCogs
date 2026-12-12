@@ -477,12 +477,6 @@ class AutoRoomCommands(MixinMeta, ABC):
                 "no longer exists. Because of that, I can no longer modify this AutoRoom.",
             )
 
-        # Gather member roles and determine the lowest ranked member role
-        member_roles = self.get_member_roles(source_channel)
-        lowest_member_role = 999999999999
-        for role in member_roles:
-            lowest_member_role = min(lowest_member_role, role.position)
-
         asc = await self.get_autoroom_source_config(source_channel)
         if not asc:
             return (
@@ -490,6 +484,9 @@ class AutoRoomCommands(MixinMeta, ABC):
                 "it seems like the AutoRoom Source this AutoRoom was made from "
                 "no longer exists. Because of that, I can no longer modify this AutoRoom.",
             )
+
+        roles_mode = asc["permission_mode"] == "roles"
+        member_roles = [] if roles_mode else self.get_member_roles(source_channel)
 
         protected_roles = await self.get_bot_roles(guild)
         if await self.config.guild(guild).mod_access():
@@ -501,7 +498,7 @@ class AutoRoomCommands(MixinMeta, ABC):
 
         denied_message = ""
         to_modify = [member_or_role]
-        update_role_access = member_or_role is None and asc["permission_mode"] == "roles"
+        update_role_access = member_or_role is None and roles_mode
         if not member_or_role:
             to_modify = [guild.default_role]
             if not update_role_access and member_roles:
@@ -516,8 +513,26 @@ class AutoRoomCommands(MixinMeta, ABC):
                 for member in autoroom_channel.members:
                     perms.update(member, asc["perms"]["allow"])
         elif access == "allow":
-            # If we are allowing a bot role, allow it
-            if isinstance(
+            if roles_mode:
+                target_roles = (
+                    member_or_role.roles
+                    if isinstance(member_or_role, discord.Member)
+                    else [member_or_role]
+                )
+                default_role_id = guild.default_role.id
+                target_role_ids = {role.id for role in target_roles} - {default_role_id}
+                allowed_roles = set(asc["role_access_allow"])
+                allowed_roles.update(role.id for role in protected_roles)
+                denied_roles = set(asc["role_access_deny"])
+
+                # An explicit role allow takes precedence over the @everyone rule.
+                if not target_role_ids.intersection(allowed_roles) and (
+                    default_role_id in denied_roles
+                    or target_role_ids.intersection(denied_roles)
+                ):
+                    denied_message = "the configured AutoRoom role rules don't allow this target."
+            # In Clone mode, retain the source channel eligibility checks.
+            elif isinstance(
                 member_or_role, discord.Role
             ) and member_or_role in await self.get_bot_roles(guild):
                 pass
@@ -543,7 +558,7 @@ class AutoRoomCommands(MixinMeta, ABC):
             elif (
                 isinstance(member_or_role, discord.Role)
                 and member_roles
-                and member_or_role.position < lowest_member_role
+                and member_or_role.position < min(role.position for role in member_roles)
             ):
                 denied_message = "this AutoRoom is using member roles, so I can't allow a lower hierarchy role."
         # Deny a specific user
