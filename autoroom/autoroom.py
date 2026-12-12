@@ -67,8 +67,9 @@ class AutoRoom(
         "perm_owner_manage_channels": True,
         "perm_send_messages": True,
     }
-    default_channel_settings: ClassVar[dict[str, int | list[int] | None]] = {
+    default_channel_settings: ClassVar[dict[str, int | str | list[int] | None]] = {
         "source_channel": None,
+        "room_mode": None,
         "owner": None,
         "associated_text_channel": None,
         "denied": [],
@@ -527,7 +528,10 @@ class AutoRoom(
         await self.config.channel(new_voice_channel).source_channel.set(
             autoroom_source.id
         )
-        if autoroom_source_config["room_type"] != "server":
+        room_type = autoroom_source_config["room_type"]
+        if room_type != "server":
+            access = {"public": "allow", "locked": "lock", "private": "deny"}[room_type]
+            await self.config.channel(new_voice_channel).room_mode.set(access)
             await self.config.channel(new_voice_channel).owner.set(member.id)
         try:
             await member.move_to(
@@ -581,9 +585,7 @@ class AutoRoom(
             )
 
         room_chat = new_legacy_text_channel or new_voice_channel
-        room_type = autoroom_source_config["room_type"]
         if room_type != "server":
-            access = {"public": "allow", "locked": "lock", "private": "deny"}[room_type]
             with suppress(Exception):
                 await room_chat.send("**Room Mode**", view=AutoRoomModePanel(self, access))
             with suppress(Exception):

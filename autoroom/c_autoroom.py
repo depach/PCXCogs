@@ -13,6 +13,7 @@ from .abc import MixinMeta
 from .pcx_lib import Perms, SettingDisplay, delete
 
 MAX_CHANNEL_NAME_LENGTH = 100
+ROOM_MODES = {"allow": "Public", "lock": "Locked", "deny": "Private"}
 
 
 class AutoRoomModePanel(discord.ui.View):
@@ -23,7 +24,7 @@ class AutoRoomModePanel(discord.ui.View):
         self.cog = cog
         self.access_select.options = [
             discord.SelectOption(label=label, value=value, default=value == access)
-            for label, value in (("Public", "allow"), ("Locked", "lock"), ("Private", "deny"))
+            for value, label in ROOM_MODES.items()
         ]
 
     @discord.ui.select(
@@ -141,6 +142,8 @@ class AutoRoomCommands(MixinMeta, ABC):
             return
 
         room_settings = SettingDisplay("Room Settings")
+        if autoroom_info["owner"]:
+            room_settings.add("Room Mode", ROOM_MODES.get(autoroom_info["room_mode"], "Unknown"))
         owner = ctx.guild.get_member(autoroom_info["owner"])
         if owner:
             room_settings.add(
@@ -605,6 +608,8 @@ class AutoRoomCommands(MixinMeta, ABC):
                 overwrites=perms.overwrites or {},
                 reason="AutoRoom: Permission change",
             )
+        if member_or_role is None:
+            await self.config.channel(autoroom_channel).room_mode.set(access)
         if access == "deny" and member_or_role is not None:
             if autoroom_channel.permissions_for(guild.me).move_members:
                 for member in autoroom_channel.members:
@@ -668,9 +673,7 @@ class AutoRoomCommands(MixinMeta, ABC):
             with suppress(discord.HTTPException):
                 await interaction.message.edit(view=AutoRoomModePanel(self, access))
 
-        access_name = {"allow": "public", "lock": "locked", "deny": "private"}[
-            access
-        ]
+        access_name = ROOM_MODES[access].lower()
         await interaction.edit_original_response(
             content=f"Room access changed to **{access_name}**."
         )
@@ -757,7 +760,7 @@ class AutoRoomCommands(MixinMeta, ABC):
     async def _panel_show_settings(self, interaction: discord.Interaction) -> None:
         """Show a concise private snapshot of the current room settings."""
         await interaction.response.defer(ephemeral=True, thinking=True)
-        autoroom_channel, _autoroom_info, message = await self._get_panel_autoroom(
+        autoroom_channel, autoroom_info, message = await self._get_panel_autoroom(
             interaction
         )
         if message:
@@ -767,6 +770,7 @@ class AutoRoomCommands(MixinMeta, ABC):
         settings = SettingDisplay("Room Settings")
         settings.add("Owner", interaction.user.display_name)
         settings.add("Name", autoroom_channel.name)
+        settings.add("Room Mode", ROOM_MODES.get(autoroom_info["room_mode"], "Unknown"))
         settings.add(
             "Access",
             self._get_autoroom_type(
