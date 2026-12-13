@@ -12,16 +12,17 @@ from .panel import SnowballFightPanel
 log = logging.getLogger(__name__)
 
 ASSETS = Path(__file__).parent / 'assets'
+DROP_LIFETIME = 60
+DROP_CLEANUP_RETRY = 300
 ITEMS = [('snowball', 65), ('stash', 15), ('cocoa', 10), ('shield', 10)]
 ART = {'snowball':'snowball.png','stash':'snowball_stash.png','cocoa':'hot_cocoa.png','shield':'snow_daddy.png'}
 TITLES = {'snowball':'❄️ Snowball!', 'stash':'☃️ Snowball stash!', 'cocoa':"☕ Baby, It's Cold Outside!", 'shield':"🛡️ Who's Your Snow Daddy?"}
 
 class Drop(discord.ui.View):
     def __init__(self, cog, item):
-        super().__init__(timeout=60)
-        self.cog, self.item, self.message = cog, item, None
+        super().__init__(timeout=DROP_LIFETIME)
+        self.cog, self.item = cog, item
         self.claimed = False
-        self.audit_task = None
         self.collect.label = 'Protect Me, Daddy!' if item == 'shield' else 'Collect'
 
     @discord.ui.button(label='Collect', style=discord.ButtonStyle.primary)
@@ -44,35 +45,12 @@ class Drop(discord.ui.View):
                 content=f'{interaction.user.mention} collected {TITLES[self.item]}',
                 view=self, allowed_mentions=discord.AllowedMentions.none(),
             )
+        except discord.NotFound:
+            pass
         except discord.HTTPException:
             log.warning('Could not update claimed snowball drop %s.', interaction.message.id, exc_info=True)
         await interaction.followup.send('Added to your inventory!', ephemeral=True)
 
-    async def on_timeout(self):
-        if self.message is None:
-            return
-        async with self.cog.lock(self.message.guild.id):
-            if self.claimed:
-                return
-            for button in self.children:
-                button.disabled = True
-        try:
-            await self.message.edit(content='❄️ This collectible expired.', view=self)
-        except discord.HTTPException:
-            pass
-
-        if self.audit_task is not None:
-            entry = await asyncio.shield(self.audit_task)
-            if entry is not None:
-                try:
-                    await entry.edit(
-                        content=f'{entry.content} · **Expired**',
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                except discord.NotFound:
-                    pass
-                except discord.HTTPException:
-                    log.warning('Could not update expired snowball drop log %s.', entry.id, exc_info=True)
 
 
 class SnowballFight(commands.Cog):
@@ -81,17 +59,23 @@ class SnowballFight(commands.Cog):
         self.config = Config.get_conf(self, identifier=763920184652, force_registration=True)
         self.config.register_guild(enabled=False, channels=[], minimum=300, maximum=900, audit=0, damage=15, critical=30, recovery=25, cooldown=300, immunity=900, bonus=20)
         self.config.register_member(joined=False, snowballs=0, cocoa=0, shield=0, lost=0, last_throw=0, protected_until=0)
+        self.config.register_global(pending_drops={})
         self.locks = {}
         self.views = set()
+        self.drop_cleanup_tasks = {}
+        self.drop_record_tasks = set()
         self.task = asyncio.create_task(self.loop())
 
     def lock(self, guild_id):
         return self.locks.setdefault(guild_id, asyncio.Lock())
 
-    def cog_unload(self):
-        self.task.cancel()
+    async def cog_unload(self):
+        tasks = [self.task, *self.drop_cleanup_tasks.values()]
+        for task in tasks:
+            task.cancel()
         for view in self.views:
             view.stop()
+        await asyncio.gather(*tasks, *self.drop_record_tasks, return_exceptions=True)
 
     def hunt(self):
         return self.bot.get_cog('HolidayHunt')
@@ -150,18 +134,88 @@ class SnowballFight(commands.Cog):
         item = item or random.choices([i[0] for i in ITEMS], weights=[i[1] for i in ITEMS])[0]
         self.views = {v for v in self.views if not v.is_finished()}
         view = Drop(self, item)
-        view.message = await self.send_art(channel, TITLES[item], 'First eligible player to claim wins!', ART[item], view=view)
+        message = await self.send_art(
+            channel, TITLES[item], 'First eligible player to claim wins!', ART[item], view=view,
+        )
         self.views.add(view)
+        expires_at = message.created_at.timestamp() + DROP_LIFETIME
         source = f'Manual drop by {actor.mention}' if actor is not None else 'Automatic drop'
-        view.audit_task = asyncio.create_task(self.audit(
-            channel.guild,
-            f'**Collectible dropped** in <#{channel.id}>. {TITLES[item]} · {source} · '
-            f'[View drop]({view.message.jump_url})',
-        ))
-        await asyncio.shield(view.audit_task)
+        audit_content = f'**Collectible dropped** in <#{channel.id}>. {TITLES[item]} · {source}'
+        record_task = asyncio.create_task(self.record_drop(message, channel.guild, expires_at, audit_content))
+        self.drop_record_tasks.add(record_task)
+        record_task.add_done_callback(self.drop_record_tasks.discard)
+        self.schedule_drop_cleanup(message, expires_at, view=view, record_task=record_task)
+        await asyncio.shield(record_task)
+
+    async def record_drop(self, message, guild, expires_at, audit_content):
+        key = str(message.id)
+        try:
+            async with self.config.pending_drops() as pending:
+                pending[key] = {'channel_id': message.channel.id, 'expires_at': expires_at}
+            entry = await self.audit(guild, f'{audit_content} · [View drop]({message.jump_url})')
+            if entry is not None:
+                async with self.config.pending_drops() as pending:
+                    pending[key]['audit_entry'] = {
+                        'channel_id': entry.channel.id, 'message_id': entry.id, 'content': audit_content,
+                    }
+        except Exception:
+            log.exception('Could not save cleanup record for snowball drop %s.', message.id)
+
+    def schedule_drop_cleanup(self, message, expires_at, *, view=None, record_task=None):
+        if message.id not in self.drop_cleanup_tasks:
+            self.drop_cleanup_tasks[message.id] = asyncio.create_task(
+                self.cleanup_drop(message, expires_at, view=view, record_task=record_task)
+            )
+
+    async def cleanup_drop(self, message, expires_at, *, view=None, record_task=None):
+        try:
+            await asyncio.sleep(max(0, expires_at - time.time()))
+            if view is not None:
+                async with self.lock(message.guild.id):
+                    view.stop()
+                    self.views.discard(view)
+            while True:
+                try:
+                    await message.delete()
+                except discord.NotFound:
+                    break
+                except (discord.HTTPException, OSError):
+                    log.warning('Could not delete expired snowball drop %s. Will retry.', message.id, exc_info=True)
+                    await asyncio.sleep(DROP_CLEANUP_RETRY)
+                else:
+                    break
+
+            if record_task is not None:
+                await asyncio.shield(record_task)
+            key = str(message.id)
+            record = (await self.config.pending_drops()).get(key, {})
+            entry = record.get('audit_entry')
+            if entry is not None:
+                channel = self.bot.get_partial_messageable(entry['channel_id'])
+                log_message = channel.get_partial_message(entry['message_id'])
+                try:
+                    await log_message.edit(
+                        content=f'{entry["content"]} · **Expired (deleted)**',
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except discord.NotFound:
+                    pass
+                except discord.HTTPException:
+                    log.warning('Could not update expired snowball drop log %s.', entry['message_id'], exc_info=True)
+            async with self.config.pending_drops() as pending:
+                pending.pop(key, None)
+        finally:
+            self.drop_cleanup_tasks.pop(message.id, None)
 
     async def loop(self):
         await self.bot.wait_until_red_ready()
+        try:
+            for message_id, record in (await self.config.pending_drops()).items():
+                channel = self.bot.get_partial_messageable(record['channel_id'])
+                message = channel.get_partial_message(int(message_id))
+                self.schedule_drop_cleanup(message, record['expires_at'])
+        except Exception:
+            log.exception('Could not restore snowball drop cleanup.')
         due = {}
         while True:
             guilds = self.bot.guilds
