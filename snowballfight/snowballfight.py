@@ -5,6 +5,9 @@ import time
 from pathlib import Path
 import discord
 from redbot.core import commands, Config
+from redbot.core.utils.chat_formatting import pagify
+
+from .panel import SnowballFightPanel
 
 log = logging.getLogger(__name__)
 
@@ -298,27 +301,129 @@ class SnowballFight(commands.Cog):
             except discord.HTTPException:
                 pass
 
+    @staticmethod
+    def settings_text(settings, *, channel_limit=30):
+        status = 'on' if settings['enabled'] else 'off'
+        audit = f'<#{settings["audit"]}>' if settings['audit'] else 'Off'
+        channels = settings['channels']
+        channel_list = '\n'.join(f'- <#{channel_id}>' for channel_id in channels[:channel_limit])
+        if not channel_list:
+            channel_list = 'No drop channels configured.'
+        if channel_limit is not None and len(channels) > channel_limit:
+            channel_list += f'\n…and {len(channels) - channel_limit} more. Use `snow settings` for the full list.'
+        return (
+            '**SnowballFight settings**\n'
+            f'Snowball fights are **{status}**. '
+            f'The drop interval is **{settings["minimum"]}–{settings["maximum"]} seconds**.\n'
+            f'**Audit channel** {audit}\n\n'
+            f'**Drop and combat channels**\n{channel_list}'
+        )
+
+    @snow.command(name='panel', aliases=['settingspanel'])
+    @commands.guild_only()
+    @commands.admin_or_permissions(administrator=True)
+    async def panel(self, ctx):
+        """Open the interactive SnowballFight settings panel."""
+        settings = await self.config.guild(ctx.guild).all()
+        view = SnowballFightPanel(self)
+        self.views = {active for active in self.views if not active.is_finished()}
+        self.views.add(view)
+        try:
+            view.message = await ctx.send(
+                self.settings_text(settings), view=view, allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            view.stop()
+            self.views.discard(view)
+            raise
+
+    @snow.command(name='settings')
+    @commands.guild_only()
+    @commands.admin_or_permissions(administrator=True)
+    async def show_settings(self, ctx):
+        """Show event status, drop channels, interval, and audit channel."""
+        settings = await self.config.guild(ctx.guild).all()
+        for page in pagify(self.settings_text(settings, channel_limit=None)):
+            await ctx.send(page, allowed_mentions=discord.AllowedMentions.none())
+
+    async def add_drop_channels(self, guild, channel_ids):
+        hunt = self.hunt()
+        if hunt is None:
+            return 'Load HolidayHunt first.'
+        candidates = []
+        unavailable = []
+        for channel_id in channel_ids:
+            try:
+                channel = await hunt.resolve_drop_channel(guild, channel_id)
+            except (discord.HTTPException, discord.InvalidData):
+                unavailable.append(channel_id)
+                continue
+            if self.can_drop_in(hunt, channel, guild.me):
+                candidates.append(channel_id)
+            else:
+                unavailable.append(channel_id)
+
+        async with self.lock(guild.id), self.config.guild(guild).all() as settings:
+            channels = settings['channels']
+            added = list(dict.fromkeys(channel_id for channel_id in candidates if channel_id not in channels))
+            settings['channels'] = [*channels, *added]
+
+        mentions = ', '.join(f'<#{channel_id}>' for channel_id in added)
+        message = f'Added {mentions}.' if added else 'No new drop channels added.'
+        if unavailable:
+            mentions = ', '.join(f'<#{channel_id}>' for channel_id in unavailable)
+            message += f' I could not access or send snowball drops in {mentions}.'
+        return message
+
+    async def remove_drop_channels(self, guild, channel_ids):
+        async with self.lock(guild.id), self.config.guild(guild).all() as settings:
+            channels = settings['channels']
+            remaining = [channel_id for channel_id in channels if channel_id not in channel_ids]
+            removed = len(channels) - len(remaining)
+            if not removed:
+                return 'None of those channels are on the drop list.'
+            settings['channels'] = remaining
+            stopped = settings['enabled'] and not remaining
+            if stopped:
+                settings['enabled'] = False
+
+        message = f'Removed {removed} drop channel(s).'
+        if stopped:
+            message += ' Snowball fights are now off.'
+        return message
+
+    async def start_event(self, guild, channels=None):
+        hunt = self.hunt()
+        if hunt is None:
+            return 'Load HolidayHunt first.'
+        if channels is not None:
+            for channel in channels:
+                if not self.can_drop_in(hunt, channel, guild.me):
+                    return f'I need permission to view {channel.mention} and send snowball embeds and any configured artwork there.'
+        async with self.lock(guild.id), self.config.guild(guild).all() as settings:
+            if channels is not None:
+                settings['channels'] = list(dict.fromkeys(channel.id for channel in channels))
+            if not settings['channels']:
+                return 'Add a drop channel first.'
+            settings['enabled'] = True
+        return 'Snowball fights enabled.'
+
+    async def stop_event(self, guild):
+        async with self.lock(guild.id):
+            await self.config.guild(guild).enabled.set(False)
+        return 'Snowball fights and cocoa recovery disabled.'
+
     @snow.command(name='start')
     @commands.admin_or_permissions(administrator=True)
     async def start(self, ctx, *channels: discord.TextChannel | discord.Thread):
-        hunt = self.hunt()
-        if hunt is None:
-            return await ctx.send('Load HolidayHunt first.')
-        channels = channels or (ctx.channel,)
-        for channel in channels:
-            if not self.can_drop_in(hunt, channel, ctx.me):
-                return await ctx.send(f'I need permission to view {channel.mention} and send snowball embeds and any configured artwork there.')
-        async with self.lock(ctx.guild.id), self.config.guild(ctx.guild).all() as s:
-            s['channels'] = list(dict.fromkeys(channel.id for channel in channels))
-            s['enabled'] = True
-        await ctx.send('Snowball fights enabled.')
+        """Enable snowball fights in the specified channels or the current channel."""
+        await ctx.send(await self.start_event(ctx.guild, channels or (ctx.channel,)))
 
     @snow.command(name='stop')
     @commands.admin_or_permissions(administrator=True)
     async def stop(self, ctx):
-        async with self.lock(ctx.guild.id):
-            await self.config.guild(ctx.guild).enabled.set(False)
-        await ctx.send('Snowball fights and cocoa recovery disabled.')
+        """Disable snowball fights and cocoa recovery."""
+        await ctx.send(await self.stop_event(ctx.guild))
 
     @snow.command(name='drop')
     @commands.admin_or_permissions(administrator=True)
@@ -330,17 +435,32 @@ class SnowballFight(commands.Cog):
             return await ctx.send('I need permission to send snowball embeds and any configured artwork here.')
         await self.drop(ctx.channel, item)
 
+    async def configure_audit(self, guild, channel=None):
+        if channel is not None:
+            if not isinstance(channel, discord.TextChannel):
+                return 'Select an accessible text channel for audit logs.'
+            permissions = channel.permissions_for(guild.me)
+            if not (permissions.view_channel and permissions.send_messages):
+                return 'I need permission to view that channel and send audit messages there.'
+        async with self.lock(guild.id):
+            await self.config.guild(guild).audit.set(channel.id if channel else 0)
+        return 'Audit channel configured.' if channel else 'Audit logging disabled.'
+
     @snow.command(name='audit')
     @commands.admin_or_permissions(administrator=True)
     async def audit_channel(self, ctx, channel: discord.TextChannel):
-        await self.config.guild(ctx.guild).audit.set(channel.id)
-        await ctx.send('Audit channel configured.')
+        """Set the channel that receives combat and recovery logs."""
+        await ctx.send(await self.configure_audit(ctx.guild, channel))
+
+    async def set_interval(self, guild, minimum, maximum):
+        if not 60 <= minimum <= maximum <= 86400:
+            return 'Use 60 <= minimum <= maximum <= 86400 seconds.'
+        async with self.lock(guild.id), self.config.guild(guild).all() as settings:
+            settings['minimum'], settings['maximum'] = minimum, maximum
+        return 'Interval updated for the next scheduling cycle.'
 
     @snow.command(name='interval')
     @commands.admin_or_permissions(administrator=True)
     async def interval(self, ctx, minimum: int, maximum: int):
-        if not 60 <= minimum <= maximum <= 86400:
-            return await ctx.send('Use 60 <= minimum <= maximum <= 86400.')
-        async with self.config.guild(ctx.guild).all() as s:
-            s['minimum'], s['maximum'] = minimum, maximum
-        await ctx.send('Interval updated for the next scheduling cycle.')
+        """Set the minimum and maximum drop interval in seconds."""
+        await ctx.send(await self.set_interval(ctx.guild, minimum, maximum))
