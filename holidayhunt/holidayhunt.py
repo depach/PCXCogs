@@ -296,11 +296,12 @@ class Gift(discord.ui.View):
         async with self.claim_lock:
             award = await self.award(interaction, button)
         if award:
-            rarity, points = award
+            rarity, points, points_before, points_after = award
             await self.cog.send_gift_log(
                 interaction.guild.id,
                 f'**Gift claimed** in <#{interaction.channel_id}> by {interaction.user.mention}. '
-                f'**{rarity}** · **+{points} points** · Message `{interaction.message.id}`',
+                f'**{rarity}** · **+{points} points** · **{points_before} → {points_after} points** · '
+                f'Message `{interaction.message.id}`',
             )
 
     async def award(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -313,7 +314,9 @@ class Gift(discord.ui.View):
         rarity, points, _ = random.choices(GIFTS, weights=[g[2] for g in GIFTS])[0]
         try:
             async with self.cog.config.member(interaction.user).score() as score:
-                score['points'] += points
+                points_before = score['points']
+                points_after = points_before + points
+                score['points'] = points_after
                 score['gifts'] += 1
         except Exception:
             log.exception('Could not save gift claim on message %s.', interaction.message.id)
@@ -347,7 +350,7 @@ class Gift(discord.ui.View):
                     )
             except Exception:
                 log.exception('Could not process the snowball bonus on message %s.', interaction.message.id)
-        return rarity, points
+        return rarity, points, points_before, points_after
 
     async def close_for_expiry(self):
         self.expired = True

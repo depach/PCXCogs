@@ -267,8 +267,10 @@ class SnowballFight(commands.Cog):
                             state['shield'] = 0
                             title, art = '🛡️ Not on Daddy’s watch!', 'snow_daddy_protection.gif'
                         else:
-                            loss = min(max(0, score['points']), damage)
-                            score['points'] -= loss
+                            points_before = score['points']
+                            loss = min(max(0, points_before), damage)
+                            points_after = points_before - loss
+                            score['points'] = points_after
                             state['lost'] += loss
                             title, art = ('💥 Critical hit!', 'snowball_critical.gif') if roll >= 90 else ('🎯 Direct hit!', 'snowball_hit.gif')
                 except Exception:
@@ -277,7 +279,10 @@ class SnowballFight(commands.Cog):
                         data['last_throw'] = a['last_throw']
                     raise
         desc = f'{ctx.author.mention} threw a snowball at {target.mention}. **{loss} points lost.**'
-        await self.audit(ctx.guild, f'{ctx.author.id} -> {target.id}: {title}; loss={loss}')
+        audit_message = f'{ctx.author.id} -> {target.id}: {title}; loss={loss}'
+        if loss:
+            audit_message += f' · {points_before} → {points_after} points'
+        await self.audit(ctx.guild, audit_message)
         await self.send_art(ctx, title, desc, art)
 
     @snow.command(name='cocoa')
@@ -297,12 +302,16 @@ class SnowballFight(commands.Cog):
                 state = self.combat_state(score, d)
                 if state['cocoa'] and state['lost']:
                     amount = min(s['recovery'], state['lost'])
-                    score['points'] += amount
+                    points_before = score['points']
+                    points_after = points_before + amount
+                    score['points'] = points_after
                     state['cocoa'] -= 1
                     state['lost'] -= amount
             if not amount:
                 return await ctx.send('You need an active event, cocoa and previously lost points.')
-        await self.audit(ctx.guild, f'{ctx.author.id}: cocoa restored {amount}')
+        await self.audit(
+            ctx.guild, f'{ctx.author.id}: cocoa restored {amount} · {points_before} → {points_after} points',
+        )
         await self.send_art(ctx, '☕ Warm and toasty!', f'Restored **{amount} points**.', 'hot_cocoa.png')
 
     async def audit(self, guild, text):
