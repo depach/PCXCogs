@@ -27,6 +27,7 @@ GIFT_SENDER_LIMIT = 50
 GIFT_MESSAGE_LIMIT = 1000
 GIFT_LIFETIME = 60
 THUMBNAIL_LIMIT = 512 * 1024
+GIFT_THUMBNAIL_NAME = 'gift-thumbnail'
 GIFT_CLEANUP_RETRY = 300
 DROP_CHANNEL_TYPES = [
     discord.ChannelType.text,
@@ -349,8 +350,16 @@ class Gift(discord.ui.View):
         button.label = f'{self.label_prefix}{self.name} Claimed'
         embed = discord.Embed(title=f'{self.emoji_text} {rarity} {self.name}!', description=f'{interaction.user.mention} earned **{points} Christmas points!**', color=0x228B22)
         try:
+            attachments = [
+                attachment for attachment in interaction.message.attachments
+                if attachment.filename.startswith(f'{GIFT_THUMBNAIL_NAME}.')
+            ]
+            if attachments:
+                embed.set_thumbnail(url=f'attachment://{attachments[0].filename}')
             file = self.cog.art(embed, f'gift_{rarity.lower()}.png')
-            await interaction.edit_original_response(embed=embed, view=self, attachments=[file] if file else [])
+            if file is not None:
+                attachments.append(file)
+            await interaction.edit_original_response(embed=embed, view=self, attachments=attachments)
         except (discord.HTTPException, OSError):
             log.warning('Could not update claimed gift on message %s.', interaction.message.id, exc_info=True)
             try:
@@ -460,7 +469,7 @@ class HolidayHunt(commands.Cog):
         extension = thumbnail_extension(data)
         if extension is None:
             return None
-        filename = f'gift-thumbnail.{extension}'
+        filename = f'{GIFT_THUMBNAIL_NAME}.{extension}'
         embed.set_thumbnail(url=f'attachment://{filename}')
         return discord.File(io.BytesIO(data), filename=filename)
 
