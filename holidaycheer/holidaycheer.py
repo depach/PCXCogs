@@ -55,6 +55,156 @@ MESSAGES = [
 ]
 
 
+class HolidayCheerPanel(discord.ui.View):
+    """Interactive server settings for holiday reminders."""
+
+    def __init__(self, cog):
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.message = None
+
+    async def interaction_check(self, interaction):
+        guild, user = interaction.guild, interaction.user
+        if (
+            not self.is_finished()
+            and guild is not None
+            and isinstance(user, discord.Member)
+            and not await self.cog.bot.cog_disabled_in_guild(self.cog, guild)
+            and (
+                user.guild_permissions.manage_guild
+                or user.guild_permissions.administrator
+                or await self.cog.bot.is_owner(user)
+                or await self.cog.bot.is_admin(user)
+            )
+        ):
+            return True
+        await interaction.response.send_message(
+            "Only staff with access to HolidayCheer settings can use this panel.",
+            ephemeral=True,
+        )
+        return False
+
+    async def on_timeout(self):
+        self.cog.panels.discard(self)
+        if self.message is not None:
+            try:
+                await self.message.edit(view=None)
+            except discord.HTTPException:
+                pass
+
+    async def refresh(self, interaction, feedback=None):
+        await interaction.edit_original_response(embed=await self.cog.settings_embed(interaction.guild))
+        if feedback:
+            await interaction.followup.send(feedback, ephemeral=True)
+
+    async def update_channels(self, interaction, *, add):
+        values = (interaction.data or {}).get("values", [])
+        if not values:
+            await interaction.response.send_message("Select at least one text channel.", ephemeral=True)
+            return
+
+        guild = interaction.guild
+        channel_ids = [int(value) for value in values]
+        if add and any(
+            not isinstance(guild.get_channel(channel_id), discord.TextChannel)
+            for channel_id in channel_ids
+        ):
+            await interaction.response.send_message("Select available text channels.", ephemeral=True)
+            return
+
+        await interaction.response.defer()
+        await self.cog.update_channels(guild, channel_ids, add=add)
+        await self.refresh(interaction, "Broadcast channels updated.")
+
+    @discord.ui.select(
+        cls=discord.ui.ChannelSelect,
+        channel_types=[discord.ChannelType.text, discord.ChannelType.news],
+        placeholder="Add broadcast channels", max_values=25, row=0,
+    )
+    async def add_channels(self, interaction, _select):
+        await self.update_channels(interaction, add=True)
+
+    @discord.ui.select(
+        cls=discord.ui.ChannelSelect,
+        channel_types=[discord.ChannelType.text, discord.ChannelType.news],
+        placeholder="Remove broadcast channels", max_values=25, row=1,
+    )
+    async def remove_channels(self, interaction, _select):
+        await self.update_channels(interaction, add=False)
+
+    @discord.ui.button(label="Start", style=discord.ButtonStyle.success, row=2)
+    async def start_broadcasts(self, interaction, _button):
+        await interaction.response.defer()
+        feedback = await self.cog.set_broadcasts(interaction.guild, enabled=True)
+        await self.refresh(interaction, feedback)
+
+    @discord.ui.button(label="Stop", style=discord.ButtonStyle.danger, row=2)
+    async def stop_broadcasts(self, interaction, _button):
+        await interaction.response.defer()
+        feedback = await self.cog.set_broadcasts(interaction.guild, enabled=False)
+        await self.refresh(interaction, feedback)
+
+    @discord.ui.button(label="Edit Timing", style=discord.ButtonStyle.secondary, row=2)
+    async def edit_timing(self, interaction, _button):
+        settings = await self.cog.config.guild(interaction.guild).all()
+        await interaction.response.send_modal(HolidayCheerTiming(self, settings))
+
+    @discord.ui.button(label="Test", style=discord.ButtonStyle.secondary, row=2)
+    async def test_broadcast(self, interaction, _button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            await self.cog.send_test_reminder(interaction.channel)
+        except discord.HTTPException:
+            await interaction.edit_original_response(content="Could not send a test reminder in this channel.")
+        else:
+            await interaction.edit_original_response(content="Test reminder sent in this channel.")
+
+    @discord.ui.button(label="Refresh", style=discord.ButtonStyle.secondary, row=2)
+    async def reload_settings(self, interaction, _button):
+        await interaction.response.defer()
+        await self.refresh(interaction)
+
+
+class HolidayCheerTiming(discord.ui.Modal, title="Holiday Cheer timing"):
+    """Edit the broadcast interval and reminder lifespan in minutes."""
+
+    def __init__(self, panel, settings):
+        super().__init__(timeout=300)
+        self.panel = panel
+        self.minimum = discord.ui.TextInput(
+            label="Minimum interval (minutes)", default=str(settings["min_minutes"]),
+        )
+        self.maximum = discord.ui.TextInput(
+            label="Maximum interval (minutes)", default=str(settings["max_minutes"]),
+        )
+        self.lifespan = discord.ui.TextInput(
+            label="Reminder lifespan (minutes)", default=str(settings["lifespan"] // 60),
+        )
+        self.add_item(self.minimum)
+        self.add_item(self.maximum)
+        self.add_item(self.lifespan)
+
+    async def interaction_check(self, interaction):
+        return await self.panel.interaction_check(interaction)
+
+    async def on_submit(self, interaction):
+        try:
+            minimum = int(self.minimum.value)
+            maximum = int(self.maximum.value)
+            lifespan = int(self.lifespan.value)
+        except ValueError:
+            await interaction.response.send_message("Enter whole numbers in minutes.", ephemeral=True)
+            return
+
+        await interaction.response.defer()
+        try:
+            await self.panel.cog.set_timing(interaction.guild, interval=(minimum, maximum), lifespan=lifespan)
+        except ValueError as error:
+            await interaction.followup.send(str(error), ephemeral=True)
+            return
+        await self.panel.refresh(interaction, "Broadcast timing updated.")
+
+
 class HolidayCheer(commands.Cog):
     """Festive randomized reminders for Sleigh Mail."""
 
@@ -80,6 +230,7 @@ class HolidayCheer(commands.Cog):
 
         self.task = None
         self.lock = asyncio.Lock()
+        self.panels = set()
 
     # ==========================================
     # COG LIFECYCLE
@@ -93,6 +244,9 @@ class HolidayCheer(commands.Cog):
     def cog_unload(self):
         if self.task:
             self.task.cancel()
+        for panel in self.panels:
+            panel.stop()
+        self.panels.clear()
 
     # ==========================================
     # RANDOMIZED SCHEDULING
@@ -244,159 +398,123 @@ class HolidayCheer(commands.Cog):
         """Manage festive Sleigh Mail broadcasts."""
         pass
 
-    # ADD CHANNEL
+    @holidaycheer.command(name="panel", aliases=["settingspanel"])
+    async def panel(self, ctx):
+        """Open the interactive HolidayCheer settings panel."""
+        embed = await self.settings_embed(ctx.guild)
+        view = HolidayCheerPanel(self)
+        self.panels.add(view)
+        try:
+            view.message = await ctx.send(
+                embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            view.stop()
+            self.panels.discard(view)
+            raise
+
+    async def update_channels(self, guild, channel_ids, *, add):
+        async with self.lock, self.config.guild(guild).channels() as channels:
+            if add:
+                channels[:] = list(dict.fromkeys([*channels, *channel_ids]))
+            else:
+                channels[:] = [channel_id for channel_id in channels if channel_id not in channel_ids]
 
     @holidaycheer.command(name="addchannel")
-    async def add_channel(
-        self, ctx, channel: discord.TextChannel
-    ):
+    async def add_channel(self, ctx, channel: discord.TextChannel):
         """Add a channel to the broadcast rotation."""
-
-        async with self.lock:
-            async with self.config.guild(
-                ctx.guild
-            ).channels() as channels:
-
-                if channel.id not in channels:
-                    channels.append(channel.id)
-
-        await ctx.send(
-            f"🎄 Added {channel.mention} to the broadcast rotation."
-        )
-
-    # REMOVE CHANNEL
+        await self.update_channels(ctx.guild, [channel.id], add=True)
+        await ctx.send(f"🎄 Added {channel.mention} to the broadcast rotation.")
 
     @holidaycheer.command(name="removechannel")
-    async def remove_channel(
-        self, ctx, channel: discord.TextChannel
-    ):
+    async def remove_channel(self, ctx, channel: discord.TextChannel):
         """Remove a channel from the broadcast rotation."""
+        await self.update_channels(ctx.guild, [channel.id], add=False)
+        await ctx.send(f"🎄 {channel.mention} has been removed from the broadcast rotation.")
 
-        async with self.lock:
-            async with self.config.guild(
-                ctx.guild
-            ).channels() as channels:
+    async def set_timing(self, guild, *, interval=None, lifespan=None):
+        if interval is not None:
+            minimum, maximum = interval
+            if minimum < 1 or maximum < minimum:
+                raise ValueError("Enter an interval with 1 <= minimum <= maximum.")
+        if lifespan is not None and not 1 <= lifespan <= 60:
+            raise ValueError("Please enter a lifespan between 1 and 60 minutes.")
 
-                if channel.id in channels:
-                    channels.remove(channel.id)
-
-        await ctx.send(
-            f"🎄 {channel.mention} has been removed "
-            "from the broadcast rotation."
-        )
-
-    # SET BROADCAST INTERVAL
+        async with self.lock, self.config.guild(guild).all() as settings:
+            if interval is not None:
+                settings["min_minutes"], settings["max_minutes"] = interval
+                settings["next_drop"] = time.time() + random.randint(minimum, maximum) * 60
+            if lifespan is not None:
+                settings["lifespan"] = lifespan * 60
 
     @holidaycheer.command(name="interval")
-    async def interval(
-        self, ctx, minimum: int, maximum: int
-    ):
+    async def interval(self, ctx, minimum: int, maximum: int):
         """Set randomized broadcast intervals in minutes."""
-
-        if minimum < 1 or maximum < minimum:
-            await ctx.send(
-                "Please provide a valid interval."
-            )
+        try:
+            await self.set_timing(ctx.guild, interval=(minimum, maximum))
+        except ValueError as error:
+            await ctx.send(str(error))
             return
-
-        async with self.lock:
-            config = self.config.guild(ctx.guild)
-
-            await config.min_minutes.set(minimum)
-            await config.max_minutes.set(maximum)
-
-            await self.schedule_next(ctx.guild)
-
-        await ctx.send(
-            f"🎅🏻 Holiday broadcasts will appear every "
-            f"{minimum}–{maximum} minutes."
-        )
-
-    # SET MESSAGE LIFESPAN
+        await ctx.send(f"🎅🏻 Holiday broadcasts will appear every {minimum}–{maximum} minutes.")
 
     @holidaycheer.command(name="lifespan")
     async def lifespan(self, ctx, minutes: int):
         """Set how long broadcasts remain visible."""
-
-        if minutes < 1 or minutes > 60:
-            await ctx.send(
-                "Please enter a lifespan between "
-                "1 and 60 minutes."
-            )
+        try:
+            await self.set_timing(ctx.guild, lifespan=minutes)
+        except ValueError as error:
+            await ctx.send(str(error))
             return
+        await ctx.send(f"⏳ Holiday broadcasts will automatically disappear after {minutes} minute(s).")
 
+    async def set_broadcasts(self, guild, *, enabled):
         async with self.lock:
-            await self.config.guild(
-                ctx.guild
-            ).lifespan.set(minutes * 60)
+            config = self.config.guild(guild)
+            if enabled:
+                if not self.broadcast_channels(guild, await config.channels()):
+                    return (
+                        "Add a broadcast text channel where I can view the channel, "
+                        "send messages, and embed links."
+                    )
+                await self.schedule_next(guild)
+            await config.enabled.set(enabled)
 
-        await ctx.send(
-            f"⏳ Holiday broadcasts will automatically "
-            f"disappear after {minutes} minute(s)."
-        )
-
-    # START BROADCASTS
+        if enabled:
+            return "🎄 **Let the Holiday Cheer Begin!**\nRandom Sleigh Mail broadcasts are now enabled."
+        return "🎅🏻 **Santa's Taking a Break!**\nHoliday broadcasts have been disabled."
 
     @holidaycheer.command(name="start")
     async def start(self, ctx):
         """Enable automatic holiday broadcasts."""
-
-        async with self.lock:
-            config = self.config.guild(ctx.guild)
-
-            channels = self.broadcast_channels(ctx.guild, await config.channels())
-            if channels:
-                await self.schedule_next(ctx.guild)
-                await config.enabled.set(True)
-
-        if not channels:
-            await ctx.send(
-                "Add a broadcast text channel where I can view the channel, "
-                "send messages, and embed links."
-            )
-            return
-
-        await ctx.send(
-            "🎄 **Let the Holiday Cheer Begin!**\n"
-            "Random Sleigh Mail broadcasts are now enabled."
-        )
-
-    # STOP BROADCASTS
+        await ctx.send(await self.set_broadcasts(ctx.guild, enabled=True))
 
     @holidaycheer.command(name="stop")
     async def stop(self, ctx):
         """Disable automatic holiday broadcasts."""
+        await ctx.send(await self.set_broadcasts(ctx.guild, enabled=False))
 
+    async def send_test_reminder(self, channel):
         async with self.lock:
-            await self.config.guild(
-                ctx.guild
-            ).enabled.set(False)
-
-        await ctx.send(
-            "🎅🏻 **Santa's Taking a Break!**\n"
-            "Holiday broadcasts have been disabled."
-        )
-
-    # TEST BROADCAST
+            await self.send_reminder(channel)
 
     @holidaycheer.command(name="test")
     async def test(self, ctx):
         """Immediately send a sample broadcast."""
-
-        async with self.lock:
-            await self.send_reminder(ctx.channel)
-
-    # VIEW SETTINGS
+        await self.send_test_reminder(ctx.channel)
 
     @holidaycheer.command(name="status")
     async def status(self, ctx):
         """Display current broadcast settings."""
+        await ctx.send(
+            embed=await self.settings_embed(ctx.guild),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
-        settings = await self.config.guild(ctx.guild).all()
-
+    async def settings_embed(self, guild):
+        settings = await self.config.guild(guild).all()
         eligible_ids = {
             channel.id
-            for channel in self.broadcast_channels(ctx.guild, settings["channels"])
+            for channel in self.broadcast_channels(guild, settings["channels"])
         }
         channels = [
             f"<#{channel_id}>" if channel_id in eligible_ids else f"<#{channel_id}> (unavailable)"
@@ -455,7 +573,4 @@ class HolidayCheer(commands.Cog):
             text="Sleigh Mail • The North Pole"
         )
 
-        await ctx.send(
-            embed=embed,
-            allowed_mentions=discord.AllowedMentions.none()
-        )
+        return embed
