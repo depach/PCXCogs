@@ -815,6 +815,28 @@ class HolidayHunt(commands.Cog):
             return
         await self.drop(channel, actor=ctx.author)
 
+    @holiday.command(name='storm')
+    @commands.guild_only()
+    @commands.admin_or_permissions(administrator=True)
+    async def storm(self, ctx, channel: discord.TextChannel | discord.Thread, number: int = 10):
+        """Drop multiple gifts in a channel or thread. Defaults to 10."""
+        if number < 1:
+            await ctx.send('Enter a positive number of drops.')
+            return
+        if not self.can_drop_in(channel, ctx.me):
+            await ctx.send(f'I need permission to view {channel.mention} and send gift embeds and any configured artwork there.')
+            return
+
+        for posted in range(number):
+            try:
+                await self.drop(channel, actor=ctx.author)
+            except (discord.HTTPException, OSError):
+                log.warning('Could not finish storm in channel %s.', channel.id, exc_info=True)
+                await ctx.send(f'The storm stopped after {posted} of {number} drops in {channel.mention}.')
+                return
+
+        await ctx.send(f'Posted {number} gift drop(s) in {channel.mention}.')
+
     @holiday.command(name='interval')
     @commands.admin_or_permissions(administrator=True)
     async def interval(self, ctx, minimum: int, maximum: int):

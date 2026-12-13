@@ -508,6 +508,32 @@ class SnowballFight(commands.Cog):
             settings['minimum'], settings['maximum'] = minimum, maximum
         return 'Interval updated for the next scheduling cycle.'
 
+    @snow.command(name='storm', with_app_command=False)
+    @commands.guild_only()
+    @commands.admin_or_permissions(administrator=True)
+    async def storm(self, ctx, channel: discord.TextChannel | discord.Thread, number: int = 10):
+        """Drop multiple collectibles in a channel or thread. Defaults to 10."""
+        if number < 1:
+            await ctx.send('Enter a positive number of drops.')
+            return
+        hunt = self.hunt()
+        if hunt is None or not await self.config.guild(ctx.guild).enabled():
+            await ctx.send('Load HolidayHunt and enable the snowball fight first.')
+            return
+        if not self.can_drop_in(hunt, channel, ctx.me):
+            await ctx.send(f'I need permission to view {channel.mention} and send snowball embeds and any configured artwork there.')
+            return
+
+        for posted in range(number):
+            try:
+                await self.drop(channel, actor=ctx.author)
+            except (discord.HTTPException, OSError):
+                log.warning('Could not finish storm in channel %s.', channel.id, exc_info=True)
+                await ctx.send(f'The storm stopped after {posted} of {number} drops in {channel.mention}.')
+                return
+
+        await ctx.send(f'Posted {number} collectible drop(s) in {channel.mention}.')
+
     @snow.command(name='interval', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def interval(self, ctx, minimum: int, maximum: int):
