@@ -623,13 +623,15 @@ class HolidayHunt(commands.Cog):
         except Exception:
             log.warning('Could not send a HolidayHunt log in guild %s.', guild_id, exc_info=True)
 
-    @commands.group(name='holiday', invoke_without_command=True)
+    @commands.hybrid_group(name='holiday')
     @commands.guild_only()
-    async def holiday(self, ctx):
+    @discord.app_commands.guild_only()
+    async def holiday(self, ctx: commands.Context):
         """Holiday gift hunt commands."""
-        await ctx.send_help()
+        if ctx.invoked_subcommand is None:
+            await ctx.send_help()
 
-    @holiday.command(name='addchannel')
+    @holiday.command(name='addchannel', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def add_channel(self, ctx, channel: discord.TextChannel | discord.Thread):
         """Add a text channel or thread to the automatic drop list."""
@@ -650,7 +652,7 @@ class HolidayHunt(commands.Cog):
                 settings['channel'] = 0
         return added
 
-    @holiday.command(name='removechannel')
+    @holiday.command(name='removechannel', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def remove_channel(self, ctx, channel: str):
         """Remove a drop channel by mention or channel ID."""
@@ -688,7 +690,7 @@ class HolidayHunt(commands.Cog):
                 )
         return removed, stopped
 
-    @holiday.command(name='panel', aliases=['settingspanel'])
+    @holiday.command(name='panel', with_app_command=False, aliases=['settingspanel'])
     @commands.admin_or_permissions(administrator=True)
     async def panel(self, ctx):
         """Open the interactive settings panel for HolidayHunt."""
@@ -705,7 +707,7 @@ class HolidayHunt(commands.Cog):
             self.views.discard(view)
             raise
 
-    @holiday.command(name='settings', aliases=['channels'])
+    @holiday.command(name='settings', with_app_command=False, aliases=['channels'])
     @commands.admin_or_permissions(administrator=True)
     async def show_settings(self, ctx):
         """Show automatic drop channels, status, and interval."""
@@ -732,40 +734,40 @@ class HolidayHunt(commands.Cog):
             f'**Drop channels**\n{channels}'
         )
 
-    @holiday.command(name='logchannel')
+    @holiday.command(name='logchannel', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def set_log_channel(self, ctx, channel: discord.TextChannel | discord.Thread):
         """Set the channel that receives HolidayHunt logs."""
         await ctx.send(await self.configure_log_channel(ctx.guild, channel.id))
 
-    @holiday.command(name='nologchannel')
+    @holiday.command(name='nologchannel', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def disable_log_channel(self, ctx):
         """Turn off HolidayHunt logs for this server."""
         await ctx.send(await self.configure_log_channel(ctx.guild, 0))
 
-    @holiday.command(name='appearance')
+    @holiday.command(name='appearance', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def set_gift_appearance(self, ctx, emoji: str, *, name: str):
         """Set the emoji and name used for new gifts."""
         error = await self.set_appearance(ctx.guild, name=name, emoji=emoji)
         await ctx.send(error or 'Gift appearance updated for new drops.')
 
-    @holiday.command(name='droptext')
+    @holiday.command(name='droptext', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def set_drop_text(self, ctx, sender: str, *, message: str):
         """Set the sender name and message shown on new drops."""
         error = await self.set_appearance(ctx.guild, sender=sender, message=message)
         await ctx.send(error or 'Sender and message updated for new drops.')
 
-    @holiday.command(name='resetappearance')
+    @holiday.command(name='resetappearance', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def reset_gift_appearance(self, ctx):
         """Restore the default gift name, emoji, sender, and drop message."""
         await self.set_appearance(ctx.guild, name='', emoji='', sender='', message='')
         await ctx.send('New gifts will use the default appearance.')
 
-    @holiday.command(name='start')
+    @holiday.command(name='start', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def start(self, ctx):
         """Start automatic gifts using the configured channel list."""
@@ -790,7 +792,7 @@ class HolidayHunt(commands.Cog):
         if task:
             task.cancel()
 
-    @holiday.command(name='stop')
+    @holiday.command(name='stop', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def stop(self, ctx):
         """Stop automatic gifts in all configured channels."""
@@ -805,7 +807,7 @@ class HolidayHunt(commands.Cog):
         if was_enabled:
             await self.send_gift_log(guild.id, f'**Automatic drops stopped** by {actor.mention}.')
 
-    @holiday.command(name='drop')
+    @holiday.command(name='drop', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def manual_drop(self, ctx, channel: discord.TextChannel | discord.Thread | None = None):
         """Drop one gift here or in the specified channel or thread."""
@@ -815,7 +817,7 @@ class HolidayHunt(commands.Cog):
             return
         await self.drop(channel, actor=ctx.author)
 
-    @holiday.command(name='storm')
+    @holiday.command(name='storm', with_app_command=False)
     @commands.guild_only()
     @commands.admin_or_permissions(administrator=True)
     async def storm(self, ctx, channel: discord.TextChannel | discord.Thread, number: int = 10):
@@ -837,7 +839,7 @@ class HolidayHunt(commands.Cog):
 
         await ctx.send(f'Posted {number} gift drop(s) in {channel.mention}.')
 
-    @holiday.command(name='interval')
+    @holiday.command(name='interval', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def interval(self, ctx, minimum: int, maximum: int):
         """Set minimum and maximum drop interval in seconds."""
@@ -856,11 +858,13 @@ class HolidayHunt(commands.Cog):
             settings['minimum'], settings['maximum'] = minimum, maximum
 
     @holiday.command(name='points')
-    async def points(self, ctx):
+    async def points(self, ctx: commands.Context):
+        """Show your HolidayHunt points and presents."""
+        await ctx.defer()
         score = await self.config.member(ctx.author).score()
         await ctx.send(f"🎁 {ctx.author.mention}: **{score['points']} points**, {score['gifts']} presents.")
 
-    @holiday.command(name='leaderboard')
+    @holiday.command(name='leaderboard', with_app_command=False)
     async def leaderboard(self, ctx):
         members = await self.config.all_members(ctx.guild)
         rows = sorted(members.items(), key=lambda row: (row[1]['score']['points'], row[1]['score']['gifts']), reverse=True)
