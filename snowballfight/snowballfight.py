@@ -663,13 +663,18 @@ class SnowballFight(commands.Cog):
 
     @snow.command(name='drop', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
-    async def manual(self, ctx, item: str = 'snowball'):
+    async def manual(self, ctx, item: str = 'snowball', channel: discord.TextChannel | discord.Thread | None = None):
+        """Drop a snowball, stash, cocoa, or shield here or in a selected channel."""
+        item = item.casefold()
+        if item not in TITLES:
+            return await ctx.send(f'Choose a drop item: {", ".join(TITLES)}.')
         hunt = self.hunt()
-        if hunt is None or item not in TITLES or not await self.config.guild(ctx.guild).enabled():
-            return await ctx.send('Load HolidayHunt and enable the event first. Items: snowball, stash, cocoa, shield.')
-        if not self.can_drop_in(hunt, ctx.channel, ctx.me):
-            return await ctx.send('I need permission to send snowball embeds here.')
-        await self.drop(ctx.channel, item, actor=ctx.author)
+        if hunt is None or not await self.config.guild(ctx.guild).enabled():
+            return await ctx.send('Load HolidayHunt and enable the snowball fight first.')
+        channel = channel or ctx.channel
+        if not self.can_drop_in(hunt, channel, ctx.me):
+            return await ctx.send(f'I need permission to send snowball embeds in {channel.mention}.')
+        await self.drop(channel, item, actor=ctx.author)
 
     async def configure_audit(self, guild, channel=None):
         if channel is not None:
@@ -762,8 +767,14 @@ class SnowballFight(commands.Cog):
     @snow.command(name='storm', with_app_command=False)
     @commands.guild_only()
     @commands.admin_or_permissions(administrator=True)
-    async def storm(self, ctx, channel: discord.TextChannel | discord.Thread, number: int = 10):
-        """Drop multiple collectibles in a channel or thread. Defaults to 10."""
+    async def storm(
+        self, ctx, channel: discord.TextChannel | discord.Thread, number: int = 10, item: str | None = None,
+    ):
+        """Drop multiple collectibles. Optionally specify snowball, stash, cocoa, or shield."""
+        if item is not None:
+            item = item.casefold()
+            if item not in TITLES:
+                return await ctx.send(f'Choose a drop item: {", ".join(TITLES)}.')
         if number < 1:
             await ctx.send('Enter a positive number of drops.')
             return
@@ -777,7 +788,7 @@ class SnowballFight(commands.Cog):
 
         for posted in range(number):
             try:
-                await self.drop(channel, actor=ctx.author)
+                await self.drop(channel, item, actor=ctx.author)
             except (discord.HTTPException, OSError):
                 log.warning('Could not finish storm in channel %s.', channel.id, exc_info=True)
                 await ctx.send(f'The storm stopped after {posted} of {number} drops in {channel.mention}.')
