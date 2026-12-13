@@ -336,6 +336,17 @@ class Gift(discord.ui.View):
                 await interaction.followup.send(f'You earned **{points} Christmas points!**', ephemeral=True)
             except discord.HTTPException:
                 log.warning('Could not confirm gift claim on message %s.', interaction.message.id, exc_info=True)
+
+        snow = self.cog.bot.get_cog('SnowballFight')
+        if snow is not None:
+            try:
+                bonus = await snow.bonus_for_present(interaction.user)
+                if bonus:
+                    await interaction.followup.send(
+                        '❄️ Bonus snowball added to your inventory!', ephemeral=True,
+                    )
+            except Exception:
+                log.exception('Could not process the snowball bonus on message %s.', interaction.message.id)
         return rarity, points
 
     async def close_for_expiry(self):
