@@ -314,8 +314,6 @@ class SnowballFight(commands.Cog):
     @discord.app_commands.guild_only()
     async def snow(self, ctx: commands.Context):
         """Snowball fight commands."""
-        if ctx.invoked_subcommand is None:
-            await ctx.send_help()
 
     @snow.command(name='join')
     async def join(self, ctx: commands.Context):

@@ -628,8 +628,6 @@ class HolidayHunt(commands.Cog):
     @discord.app_commands.guild_only()
     async def holiday(self, ctx: commands.Context):
         """Holiday gift hunt commands."""
-        if ctx.invoked_subcommand is None:
-            await ctx.send_help()
 
     @holiday.command(name='addchannel', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
