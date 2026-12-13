@@ -296,11 +296,12 @@ class Gift(discord.ui.View):
         async with self.claim_lock:
             award = await self.award(interaction, button)
         if award:
-            rarity, points = award
+            rarity, points, points_before, points_after = award
             await self.cog.send_gift_log(
                 interaction.guild.id,
                 f'**Gift claimed** in <#{interaction.channel_id}> by {interaction.user.mention}. '
-                f'**{rarity}** · **+{points} points** · Message `{interaction.message.id}`',
+                f'**{rarity}** · **+{points} points** · **{points_before} → {points_after} points** · '
+                f'Message `{interaction.message.id}`',
             )
 
     async def award(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -313,7 +314,9 @@ class Gift(discord.ui.View):
         rarity, points, _ = random.choices(GIFTS, weights=[g[2] for g in GIFTS])[0]
         try:
             async with self.cog.config.member(interaction.user).score() as score:
-                score['points'] += points
+                points_before = score['points']
+                points_after = points_before + points
+                score['points'] = points_after
                 score['gifts'] += 1
         except Exception:
             log.exception('Could not save gift claim on message %s.', interaction.message.id)
@@ -336,7 +339,18 @@ class Gift(discord.ui.View):
                 await interaction.followup.send(f'You earned **{points} Christmas points!**', ephemeral=True)
             except discord.HTTPException:
                 log.warning('Could not confirm gift claim on message %s.', interaction.message.id, exc_info=True)
-        return rarity, points
+
+        snow = self.cog.bot.get_cog('SnowballFight')
+        if snow is not None:
+            try:
+                bonus = await snow.bonus_for_present(interaction.user)
+                if bonus:
+                    await interaction.followup.send(
+                        '❄️ Bonus snowball added to your inventory!', ephemeral=True,
+                    )
+            except Exception:
+                log.exception('Could not process the snowball bonus on message %s.', interaction.message.id)
+        return rarity, points, points_before, points_after
 
     async def close_for_expiry(self):
         self.expired = True
@@ -384,7 +398,7 @@ class HolidayHunt(commands.Cog):
         for message_id, record in (await self.config.pending_gifts()).items():
             channel = self.bot.get_partial_messageable(record['channel_id'])
             message = channel.get_partial_message(int(message_id))
-            self.schedule_gift_cleanup(message, record['expires_at'], guild_id=record.get('guild_id'))
+            self.schedule_gift_cleanup(message, record['expires_at'])
         for guild in self.bot.guilds:
             if await self.config.guild(guild).enabled():
                 self.launch(guild)
@@ -419,36 +433,41 @@ class HolidayHunt(commands.Cog):
         self.views.add(view)
         expires_at = message.created_at.timestamp() + GIFT_LIFETIME
         guild_id = channel.guild.id
-        record_task = asyncio.create_task(self.record_gift(message.id, channel.id, guild_id, expires_at))
+        source = f'Manual drop by {actor.mention}' if actor is not None else 'Automatic drop'
+        log_content = f'**Gift dropped** in <#{channel.id}>. {source}'
+        record_task = asyncio.create_task(self.record_gift(message, guild_id, expires_at, log_content))
         self.gift_record_tasks.add(record_task)
         record_task.add_done_callback(self.gift_record_tasks.discard)
-        self.schedule_gift_cleanup(message, expires_at, guild_id=guild_id, view=view, record_task=record_task)
-        source = f'Manual drop by {actor.mention}' if actor is not None else 'Automatic drop'
-        await self.send_gift_log(guild_id, f'**Gift dropped** in <#{channel.id}>. {source} · [View gift]({message.jump_url})')
+        self.schedule_gift_cleanup(message, expires_at, view=view, record_task=record_task)
+        await asyncio.shield(record_task)
 
-    async def record_gift(self, message_id, channel_id, guild_id, expires_at):
+    async def record_gift(self, message, guild_id, expires_at, log_content):
+        key = str(message.id)
         try:
             async with self.config.pending_gifts() as pending:
-                pending[str(message_id)] = {
-                    'channel_id': channel_id, 'guild_id': guild_id, 'expires_at': expires_at,
+                pending[key] = {
+                    'channel_id': message.channel.id, 'guild_id': guild_id, 'expires_at': expires_at,
                 }
+            entry = await self.send_gift_log(guild_id, f'{log_content} · [View gift]({message.jump_url})')
+            if entry is not None:
+                async with self.config.pending_gifts() as pending:
+                    pending[key]['log_entry'] = {
+                        'channel_id': entry.channel.id, 'message_id': entry.id, 'content': log_content,
+                    }
         except Exception:
-            log.exception('Could not save cleanup record for gift message %s.', message_id)
+            log.exception('Could not save cleanup record for gift message %s.', message.id)
 
-    def schedule_gift_cleanup(self, message, expires_at, *, guild_id, view=None, record_task=None):
+    def schedule_gift_cleanup(self, message, expires_at, *, view=None, record_task=None):
         if message.id not in self.gift_cleanup_tasks:
             self.gift_cleanup_tasks[message.id] = asyncio.create_task(
-                self.cleanup_gift(message, expires_at, guild_id=guild_id, view=view, record_task=record_task)
+                self.cleanup_gift(message, expires_at, view=view, record_task=record_task)
             )
 
-    async def cleanup_gift(self, message, expires_at, *, guild_id, view, record_task):
+    async def cleanup_gift(self, message, expires_at, *, view, record_task):
         try:
-            if record_task is not None:
-                await asyncio.shield(record_task)
             await asyncio.sleep(max(0, expires_at - time.time()))
             if view is not None:
                 await view.close_for_expiry()
-            removed = False
             while True:
                 try:
                     await message.delete()
@@ -458,14 +477,27 @@ class HolidayHunt(commands.Cog):
                     log.warning('Could not delete expired gift message %s. Will retry.', message.id, exc_info=True)
                     await asyncio.sleep(GIFT_CLEANUP_RETRY)
                 else:
-                    removed = True
                     break
+
+            if record_task is not None:
+                await asyncio.shield(record_task)
+            key = str(message.id)
+            record = (await self.config.pending_gifts()).get(key, {})
+            entry = record.get('log_entry')
+            if entry is not None:
+                channel = self.bot.get_partial_messageable(entry['channel_id'])
+                log_message = channel.get_partial_message(entry['message_id'])
+                try:
+                    await log_message.edit(
+                        content=f'{entry["content"]} · **Expired (deleted)**',
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except discord.NotFound:
+                    pass
+                except discord.HTTPException:
+                    log.warning('Could not update expired gift log for message %s.', message.id, exc_info=True)
             async with self.config.pending_gifts() as pending:
-                pending.pop(str(message.id), None)
-            if removed and guild_id is not None:
-                await self.send_gift_log(
-                    guild_id, f'**Gift expired** in <#{message.channel.id}>. Message `{message.id}` was deleted.'
-                )
+                pending.pop(key, None)
         finally:
             self.gift_cleanup_tasks.pop(message.id, None)
 
@@ -585,17 +617,21 @@ class HolidayHunt(commands.Cog):
             channel_id = await self.config.guild_from_id(guild_id).log_channel()
             if channel_id:
                 channel = self.bot.get_partial_messageable(channel_id)
-                await channel.send(content, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True)
+                return await channel.send(
+                    content, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True,
+                )
         except Exception:
             log.warning('Could not send a HolidayHunt log in guild %s.', guild_id, exc_info=True)
 
-    @commands.group(name='holiday', invoke_without_command=True)
+    @commands.hybrid_group(name='holiday')
     @commands.guild_only()
-    async def holiday(self, ctx):
+    @discord.app_commands.guild_only()
+    async def holiday(self, ctx: commands.Context):
         """Holiday gift hunt commands."""
-        await ctx.send_help()
+        if ctx.invoked_subcommand is None:
+            await ctx.send_help()
 
-    @holiday.command(name='addchannel')
+    @holiday.command(name='addchannel', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def add_channel(self, ctx, channel: discord.TextChannel | discord.Thread):
         """Add a text channel or thread to the automatic drop list."""
@@ -616,7 +652,7 @@ class HolidayHunt(commands.Cog):
                 settings['channel'] = 0
         return added
 
-    @holiday.command(name='removechannel')
+    @holiday.command(name='removechannel', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def remove_channel(self, ctx, channel: str):
         """Remove a drop channel by mention or channel ID."""
@@ -654,7 +690,7 @@ class HolidayHunt(commands.Cog):
                 )
         return removed, stopped
 
-    @holiday.command(name='panel', aliases=['settingspanel'])
+    @holiday.command(name='panel', with_app_command=False, aliases=['settingspanel'])
     @commands.admin_or_permissions(administrator=True)
     async def panel(self, ctx):
         """Open the interactive settings panel for HolidayHunt."""
@@ -671,7 +707,7 @@ class HolidayHunt(commands.Cog):
             self.views.discard(view)
             raise
 
-    @holiday.command(name='settings', aliases=['channels'])
+    @holiday.command(name='settings', with_app_command=False, aliases=['channels'])
     @commands.admin_or_permissions(administrator=True)
     async def show_settings(self, ctx):
         """Show automatic drop channels, status, and interval."""
@@ -698,40 +734,40 @@ class HolidayHunt(commands.Cog):
             f'**Drop channels**\n{channels}'
         )
 
-    @holiday.command(name='logchannel')
+    @holiday.command(name='logchannel', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def set_log_channel(self, ctx, channel: discord.TextChannel | discord.Thread):
         """Set the channel that receives HolidayHunt logs."""
         await ctx.send(await self.configure_log_channel(ctx.guild, channel.id))
 
-    @holiday.command(name='nologchannel')
+    @holiday.command(name='nologchannel', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def disable_log_channel(self, ctx):
         """Turn off HolidayHunt logs for this server."""
         await ctx.send(await self.configure_log_channel(ctx.guild, 0))
 
-    @holiday.command(name='appearance')
+    @holiday.command(name='appearance', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def set_gift_appearance(self, ctx, emoji: str, *, name: str):
         """Set the emoji and name used for new gifts."""
         error = await self.set_appearance(ctx.guild, name=name, emoji=emoji)
         await ctx.send(error or 'Gift appearance updated for new drops.')
 
-    @holiday.command(name='droptext')
+    @holiday.command(name='droptext', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def set_drop_text(self, ctx, sender: str, *, message: str):
         """Set the sender name and message shown on new drops."""
         error = await self.set_appearance(ctx.guild, sender=sender, message=message)
         await ctx.send(error or 'Sender and message updated for new drops.')
 
-    @holiday.command(name='resetappearance')
+    @holiday.command(name='resetappearance', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def reset_gift_appearance(self, ctx):
         """Restore the default gift name, emoji, sender, and drop message."""
         await self.set_appearance(ctx.guild, name='', emoji='', sender='', message='')
         await ctx.send('New gifts will use the default appearance.')
 
-    @holiday.command(name='start')
+    @holiday.command(name='start', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def start(self, ctx):
         """Start automatic gifts using the configured channel list."""
@@ -756,7 +792,7 @@ class HolidayHunt(commands.Cog):
         if task:
             task.cancel()
 
-    @holiday.command(name='stop')
+    @holiday.command(name='stop', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def stop(self, ctx):
         """Stop automatic gifts in all configured channels."""
@@ -771,7 +807,7 @@ class HolidayHunt(commands.Cog):
         if was_enabled:
             await self.send_gift_log(guild.id, f'**Automatic drops stopped** by {actor.mention}.')
 
-    @holiday.command(name='drop')
+    @holiday.command(name='drop', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def manual_drop(self, ctx, channel: discord.TextChannel | discord.Thread | None = None):
         """Drop one gift here or in the specified channel or thread."""
@@ -781,7 +817,29 @@ class HolidayHunt(commands.Cog):
             return
         await self.drop(channel, actor=ctx.author)
 
-    @holiday.command(name='interval')
+    @holiday.command(name='storm', with_app_command=False)
+    @commands.guild_only()
+    @commands.admin_or_permissions(administrator=True)
+    async def storm(self, ctx, channel: discord.TextChannel | discord.Thread, number: int = 10):
+        """Drop multiple gifts in a channel or thread. Defaults to 10."""
+        if number < 1:
+            await ctx.send('Enter a positive number of drops.')
+            return
+        if not self.can_drop_in(channel, ctx.me):
+            await ctx.send(f'I need permission to view {channel.mention} and send gift embeds and any configured artwork there.')
+            return
+
+        for posted in range(number):
+            try:
+                await self.drop(channel, actor=ctx.author)
+            except (discord.HTTPException, OSError):
+                log.warning('Could not finish storm in channel %s.', channel.id, exc_info=True)
+                await ctx.send(f'The storm stopped after {posted} of {number} drops in {channel.mention}.')
+                return
+
+        await ctx.send(f'Posted {number} gift drop(s) in {channel.mention}.')
+
+    @holiday.command(name='interval', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def interval(self, ctx, minimum: int, maximum: int):
         """Set minimum and maximum drop interval in seconds."""
@@ -800,11 +858,13 @@ class HolidayHunt(commands.Cog):
             settings['minimum'], settings['maximum'] = minimum, maximum
 
     @holiday.command(name='points')
-    async def points(self, ctx):
+    async def points(self, ctx: commands.Context):
+        """Show your HolidayHunt points and presents."""
+        await ctx.defer()
         score = await self.config.member(ctx.author).score()
         await ctx.send(f"🎁 {ctx.author.mention}: **{score['points']} points**, {score['gifts']} presents.")
 
-    @holiday.command(name='leaderboard')
+    @holiday.command(name='leaderboard', with_app_command=False)
     async def leaderboard(self, ctx):
         members = await self.config.all_members(ctx.guild)
         rows = sorted(members.items(), key=lambda row: (row[1]['score']['points'], row[1]['score']['gifts']), reverse=True)
