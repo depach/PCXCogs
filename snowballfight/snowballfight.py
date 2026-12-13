@@ -17,6 +17,7 @@ from .panel import SnowballFightPanel
 log = logging.getLogger(__name__)
 
 ARTWORK_LIMIT = 512 * 1024
+SNOW_EMBED_COLOR = 0x91C9EF
 DROP_LIFETIME = 60
 DROP_CLEANUP_RETRY = 300
 ITEMS = [('snowball', 65), ('stash', 15), ('cocoa', 10), ('shield', 10)]
@@ -158,11 +159,11 @@ class SnowballFight(commands.Cog):
                         return archive.read(image)
             return b''
 
-    async def send_art(self, destination, title, description, **kwargs):
-        embed = discord.Embed(title=title, description=description, color=0x91C9EF)
-        channel = destination.channel if isinstance(destination, commands.Context) else destination
-        guild = channel.guild
-        if channel.permissions_for(guild.me).attach_files:
+    async def send_art(self, ctx, title, description):
+        embed = discord.Embed(title=title, description=description, color=SNOW_EMBED_COLOR)
+        guild = ctx.guild
+        attachment = {}
+        if ctx.channel.permissions_for(guild.me).attach_files:
             try:
                 data = self.read_artwork(guild)
             except FileNotFoundError:
@@ -174,16 +175,17 @@ class SnowballFight(commands.Cog):
                 if extension is not None and len(data) <= ARTWORK_LIMIT:
                     filename = f'snowball-artwork.{extension}'
                     embed.set_image(url=f'attachment://{filename}')
-                    kwargs['file'] = discord.File(io.BytesIO(data), filename=filename)
-        return await destination.send(embed=embed, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
+                    attachment['file'] = discord.File(io.BytesIO(data), filename=filename)
+        return await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none(), **attachment)
 
     async def drop(self, channel, item=None, *, actor=None):
         item = item or random.choices([i[0] for i in ITEMS], weights=[i[1] for i in ITEMS])[0]
         self.views = {v for v in self.views if not v.is_finished()}
         view = Drop(self, item)
-        message = await self.send_art(
-            channel, TITLES[item], 'First eligible player to claim wins!', view=view,
+        embed = discord.Embed(
+            title=TITLES[item], description='First eligible player to claim wins!', color=SNOW_EMBED_COLOR,
         )
+        message = await channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
         self.views.add(view)
         expires_at = message.created_at.timestamp() + DROP_LIFETIME
         source = f'Manual drop by {actor.mention}' if actor is not None else 'Automatic drop'
@@ -641,7 +643,7 @@ class SnowballFight(commands.Cog):
             return
         await ctx.send(
             f'Saved {len(images)} SnowballFight artwork image(s). '
-            'Each embed picks one at random where I can attach files.'
+            'Throw and cocoa results pick one at random where I can attach files.'
         )
 
     @snow.command(name='audit', with_app_command=False)
