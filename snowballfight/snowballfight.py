@@ -1,0 +1,250 @@
+import asyncio
+import random
+import time
+from pathlib import Path
+import discord
+from redbot.core import commands, Config
+
+ASSETS = Path(__file__).parent / 'assets'
+ITEMS = [('snowball', 65), ('stash', 15), ('cocoa', 10), ('shield', 10)]
+ART = {'snowball':'snowball.png','stash':'snowball_stash.png','cocoa':'hot_cocoa.png','shield':'snow_daddy.png'}
+TITLES = {'snowball':'❄️ Snowball!', 'stash':'☃️ Snowball stash!', 'cocoa':"☕ Baby, It's Cold Outside!", 'shield':"🛡️ Who's Your Snow Daddy?"}
+
+class Drop(discord.ui.View):
+    def __init__(self, cog, item):
+        super().__init__(timeout=60)
+        self.cog, self.item, self.message = cog, item, None
+        self.claimed = False
+        self.collect.label = 'Protect Me, Daddy!' if item == 'shield' else 'Collect'
+
+    @discord.ui.button(label='Collect', style=discord.ButtonStyle.primary)
+    async def collect(self, interaction, button):
+        await interaction.response.defer(ephemeral=True)
+        async with self.cog.lock(interaction.guild.id):
+            if self.claimed or self.is_finished() or not await self.cog.config.guild(interaction.guild).enabled():
+                return await interaction.followup.send('This drop is unavailable.', ephemeral=True)
+            if not await self.cog.config.member(interaction.user).joined():
+                return await interaction.followup.send('Join the snowball fight first using the snow join command.', ephemeral=True)
+            amount = await self.cog.award(interaction.user, self.item)
+            if not amount:
+                return await interaction.followup.send('Your inventory is full for this item.', ephemeral=True)
+            self.claimed = True
+            self.stop()
+            button.disabled = True
+        await self.message.edit(content=f'{interaction.user.mention} collected {TITLES[self.item]}', view=self, allowed_mentions=discord.AllowedMentions.none())
+        await interaction.followup.send('Added to your inventory!', ephemeral=True)
+
+    async def on_timeout(self):
+        for button in self.children:
+            button.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(content='❄️ This collectible expired.', view=self)
+            except discord.HTTPException:
+                pass
+
+class SnowballFight(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+        self.config = Config.get_conf(self, identifier=763920184652, force_registration=True)
+        self.config.register_guild(enabled=False, channels=[], minimum=300, maximum=900, audit=0, damage=15, critical=30, recovery=25, cooldown=300, immunity=900, bonus=20)
+        self.config.register_member(joined=False, snowballs=0, cocoa=0, shield=0, lost=0, last_throw=0, protected_until=0)
+        self.locks = {}
+        self.views = set()
+        self.task = asyncio.create_task(self.loop())
+
+    def lock(self, guild_id):
+        return self.locks.setdefault(guild_id, asyncio.Lock())
+
+    def cog_unload(self):
+        self.task.cancel()
+        for view in self.views:
+            view.stop()
+
+    def hunt(self):
+        return self.bot.get_cog('HolidayHunt')
+
+    async def award(self, member, item):
+        key, count, cap = {'snowball':('snowballs',1,10),'stash':('snowballs',3,10),'cocoa':('cocoa',1,5),'shield':('shield',1,1)}[item]
+        async with self.config.member(member).all() as data:
+            amount = min(count, max(0, cap-data[key]))
+            data[key] += amount
+        return amount
+
+    async def bonus_for_present(self, member):
+        """Call once after a successful HolidayHunt gift award."""
+        async with self.lock(member.guild.id):
+            settings = await self.config.guild(member.guild).all()
+            if settings['enabled'] and await self.config.member(member).joined() and random.randrange(100) < settings['bonus']:
+                return await self.award(member, 'snowball')
+        return 0
+
+    async def send_art(self, channel, title, description, filename, **kwargs):
+        embed = discord.Embed(title=title, description=description, color=0x91C9EF)
+        path = ASSETS / filename
+        if path.is_file():
+            embed.set_image(url=f'attachment://{filename}')
+            kwargs['file'] = discord.File(path, filename=filename)
+        return await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
+
+    async def drop(self, channel, item=None):
+        item = item or random.choices([i[0] for i in ITEMS], weights=[i[1] for i in ITEMS])[0]
+        self.views = {v for v in self.views if not v.is_finished()}
+        view = Drop(self, item)
+        view.message = await self.send_art(channel, TITLES[item], 'First eligible player to claim wins!', ART[item], view=view)
+        self.views.add(view)
+
+    async def loop(self):
+        await self.bot.wait_until_ready()
+        due = {}
+        while True:
+            for guild in self.bot.guilds:
+                settings = await self.config.guild(guild).all()
+                if not settings['enabled'] or not self.hunt():
+                    due.pop(guild.id, None)
+                    continue
+                now = time.monotonic()
+                if guild.id not in due:
+                    due[guild.id] = now + random.randint(settings['minimum'], settings['maximum'])
+                if now >= due[guild.id]:
+                    due[guild.id] = now + random.randint(settings['minimum'], settings['maximum'])
+                    channels = [guild.get_channel(i) for i in settings['channels']]
+                    channels = [c for c in channels if isinstance(c, discord.TextChannel)]
+                    if channels:
+                        try:
+                            await self.drop(random.choice(channels))
+                        except discord.HTTPException:
+                            pass
+            await asyncio.sleep(5)
+
+    @commands.group(name='snow', invoke_without_command=True)
+    @commands.guild_only()
+    async def snow(self, ctx):
+        """Snowball fight commands."""
+        await ctx.send_help()
+
+    @snow.command(name='join')
+    async def join(self, ctx):
+        await self.config.member(ctx.author).joined.set(True)
+        await ctx.send('❄️ You joined the snowball fight!')
+
+    @snow.command(name='leave')
+    async def leave(self, ctx):
+        async with self.lock(ctx.guild.id):
+            await self.config.member(ctx.author).joined.set(False)
+        await ctx.send('You left the snowball fight. Your inventory is retained.')
+
+    @snow.command(name='inventory')
+    async def inventory(self, ctx):
+        d = await self.config.member(ctx.author).all()
+        await ctx.send(f"❄️ Snowballs: {d['snowballs']} | ☕ Cocoa: {d['cocoa']} | 🛡️ Snow Daddy: {d['shield']} | Recoverable points: {d['lost']}")
+
+    @snow.command(name='throw')
+    async def throw(self, ctx, target: discord.Member):
+        hunt = self.hunt()
+        if not hunt or target.bot or target == ctx.author:
+            return await ctx.send('Invalid target or HolidayHunt is not loaded.')
+        async with self.lock(ctx.guild.id):
+            s = await self.config.guild(ctx.guild).all()
+            a = await self.config.member(ctx.author).all()
+            t = await self.config.member(target).all()
+            now = int(time.time())
+            if not s['enabled'] or ctx.channel.id not in s['channels']:
+                return await ctx.send('Snowball fights are not enabled here.')
+            if not a['joined'] or not t['joined'] or not a['snowballs']:
+                return await ctx.send('Both players must join and you need a snowball.')
+            if now < a['last_throw'] + s['cooldown'] or now < t['protected_until']:
+                return await ctx.send('Attack cooldown or target immunity is active.')
+            score = await hunt.config.member(target).score()
+            if score['points'] <= 0:
+                return await ctx.send('That player has no points to lose.')
+            roll = random.randrange(100)
+            damage = s['damage'] if roll < 65 else (0 if roll < 90 else s['critical'])
+            async with self.config.member(ctx.author).all() as data:
+                data['snowballs'] -= 1
+                data['last_throw'] = now
+            loss = 0
+            if not damage:
+                title, art = '💨 Swing and a miss!', 'snowball_miss.gif'
+            elif t['shield']:
+                title, art = '🛡️ Not on Daddy’s watch!', 'snow_daddy_protection.gif'
+                async with self.config.member(target).all() as data:
+                    data['shield'] = 0
+                    data['protected_until'] = now + s['immunity']
+            else:
+                async with hunt.config.member(target).score() as score:
+                    loss = min(max(0, score['points']), damage)
+                    score['points'] -= loss
+                async with self.config.member(target).all() as data:
+                    data['lost'] += loss
+                    data['protected_until'] = now + s['immunity']
+                title, art = ('💥 Critical hit!', 'snowball_critical.gif') if roll >= 90 else ('🎯 Direct hit!', 'snowball_hit.gif')
+        desc = f'{ctx.author.mention} threw a snowball at {target.mention}. **{loss} points lost.**'
+        await self.audit(ctx.guild, f'{ctx.author.id} -> {target.id}: {title}; loss={loss}')
+        await self.send_art(ctx.channel, title, desc, art)
+
+    @snow.command(name='cocoa')
+    async def cocoa(self, ctx):
+        hunt = self.hunt()
+        if not hunt:
+            return await ctx.send('HolidayHunt is not loaded.')
+        async with self.lock(ctx.guild.id):
+            s = await self.config.guild(ctx.guild).all()
+            d = await self.config.member(ctx.author).all()
+            if not s['enabled'] or not d['joined'] or not d['cocoa'] or not d['lost']:
+                return await ctx.send('You need an active event, cocoa and previously lost points.')
+            amount = min(s['recovery'], d['lost'])
+            async with hunt.config.member(ctx.author).score() as score:
+                score['points'] += amount
+            async with self.config.member(ctx.author).all() as data:
+                data['cocoa'] -= 1
+                data['lost'] -= amount
+        await self.audit(ctx.guild, f'{ctx.author.id}: cocoa restored {amount}')
+        await self.send_art(ctx.channel, '☕ Warm and toasty!', f'Restored **{amount} points**.', 'hot_cocoa.png')
+
+    async def audit(self, guild, text):
+        channel = guild.get_channel(await self.config.guild(guild).audit())
+        if channel:
+            try:
+                await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                pass
+
+    @snow.command(name='start')
+    @commands.admin_or_permissions(administrator=True)
+    async def start(self, ctx, *channels: discord.TextChannel):
+        if not self.hunt():
+            return await ctx.send('Load HolidayHunt first.')
+        async with self.config.guild(ctx.guild).all() as s:
+            s['channels'] = [c.id for c in channels] or [ctx.channel.id]
+            s['enabled'] = True
+        await ctx.send('Snowball fights enabled.')
+
+    @snow.command(name='stop')
+    @commands.admin_or_permissions(administrator=True)
+    async def stop(self, ctx):
+        async with self.lock(ctx.guild.id):
+            await self.config.guild(ctx.guild).enabled.set(False)
+        await ctx.send('Snowball fights and cocoa recovery disabled.')
+
+    @snow.command(name='drop')
+    @commands.admin_or_permissions(administrator=True)
+    async def manual(self, ctx, item: str = 'snowball'):
+        if item not in ART or not await self.config.guild(ctx.guild).enabled():
+            return await ctx.send('Enable the event first. Items: snowball, stash, cocoa, shield.')
+        await self.drop(ctx.channel, item)
+
+    @snow.command(name='audit')
+    @commands.admin_or_permissions(administrator=True)
+    async def audit_channel(self, ctx, channel: discord.TextChannel):
+        await self.config.guild(ctx.guild).audit.set(channel.id)
+        await ctx.send('Audit channel configured.')
+
+    @snow.command(name='interval')
+    @commands.admin_or_permissions(administrator=True)
+    async def interval(self, ctx, minimum: int, maximum: int):
+        if not 60 <= minimum <= maximum <= 86400:
+            return await ctx.send('Use 60 <= minimum <= maximum <= 86400.')
+        async with self.config.guild(ctx.guild).all() as s:
+            s['minimum'], s['maximum'] = minimum, maximum
+        await ctx.send('Interval updated for the next scheduling cycle.')
