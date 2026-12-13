@@ -122,6 +122,12 @@ class SnowballFightPanel(discord.ui.View):
         feedback = await self.cog.configure_audit(interaction.guild)
         await self.refresh(interaction, feedback)
 
+    @discord.ui.button(label='Toggle Join Requirement', style=discord.ButtonStyle.secondary, row=4)
+    async def toggle_join_requirement(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        feedback = await self.cog.set_join_required(interaction.guild)
+        await self.refresh(interaction, feedback)
+
 
 class SnowballInterval(discord.ui.Modal, title='Snowball drop interval'):
     def __init__(self, panel, settings):

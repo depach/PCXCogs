@@ -47,10 +47,10 @@ class Drop(discord.ui.View):
     async def collect(self, interaction, button):
         await interaction.response.defer(ephemeral=True)
         async with self.cog.lock(interaction.guild.id):
-            if (self.claimed or self.is_finished() or self.cog.hunt() is None
-                    or not await self.cog.config.guild(interaction.guild).enabled()):
+            settings = await self.cog.config.guild(interaction.guild).all()
+            if self.claimed or self.is_finished() or self.cog.hunt() is None or not settings['enabled']:
                 return await interaction.followup.send('This drop is unavailable.', ephemeral=True)
-            if not await self.cog.config.member(interaction.user).joined():
+            if settings['require_join'] and not await self.cog.config.member(interaction.user).joined():
                 return await interaction.followup.send('Join the snowball fight first using the snow join command.', ephemeral=True)
             amount = await self.cog.award(interaction.user, self.item)
             if not amount:
@@ -76,7 +76,7 @@ class SnowballFight(commands.Cog):
         self.bot = bot
         self.artwork_dir = cog_data_path(self)
         self.config = Config.get_conf(self, identifier=763920184652, force_registration=True)
-        self.config.register_guild(enabled=False, channels=[], minimum=300, maximum=900, audit=0, damage=15, critical=30, recovery=25, cooldown=300, immunity=900, bonus=20)
+        self.config.register_guild(enabled=False, channels=[], minimum=300, maximum=900, audit=0, damage=15, critical=30, recovery=25, cooldown=300, immunity=900, bonus=20, require_join=False)
         self.config.register_member(joined=False, snowballs=0, cocoa=0, shield=0, lost=0, last_throw=0, protected_until=0)
         self.config.register_global(pending_drops={})
         self.locks = {}
@@ -137,7 +137,11 @@ class SnowballFight(commands.Cog):
         """Call once after a successful HolidayHunt gift award."""
         async with self.lock(member.guild.id):
             settings = await self.config.guild(member.guild).all()
-            if settings['enabled'] and await self.config.member(member).joined() and random.randrange(100) < settings['bonus']:
+            if not settings['enabled']:
+                return 0
+            if settings['require_join'] and not await self.config.member(member).joined():
+                return 0
+            if random.randrange(100) < settings['bonus']:
                 return await self.award(member, 'snowball')
         return 0
 
@@ -322,6 +326,8 @@ class SnowballFight(commands.Cog):
         """Join the snowball fight."""
         await ctx.defer()
         async with self.lock(ctx.guild.id):
+            if not await self.config.guild(ctx.guild).require_join():
+                return await ctx.send('This server allows everyone to participate without joining.')
             await self.config.member(ctx.author).joined.set(True)
         await ctx.send('❄️ You joined the snowball fight!')
 
@@ -330,6 +336,8 @@ class SnowballFight(commands.Cog):
         """Leave the snowball fight and keep your inventory."""
         await ctx.defer()
         async with self.lock(ctx.guild.id):
+            if not await self.config.guild(ctx.guild).require_join():
+                return await ctx.send('This server allows everyone to participate without joining.')
             await self.config.member(ctx.author).joined.set(False)
         await ctx.send('You left the snowball fight. Your inventory is retained.')
 
@@ -360,8 +368,10 @@ class SnowballFight(commands.Cog):
             now = int(time.time())
             if not s['enabled'] or ctx.channel.id not in s['channels']:
                 return await ctx.send('Snowball fights are not enabled here.')
-            if not a['joined'] or not t['joined'] or not a['snowballs']:
-                return await ctx.send('Both players must join and you need a snowball.')
+            if s['require_join'] and not (a['joined'] and t['joined']):
+                return await ctx.send('Both players must join the snowball fight first.')
+            if not a['snowballs']:
+                return await ctx.send('You need a snowball to throw.')
             target_score = hunt.config.member(target).score
             score = await target_score()
             state = self.combat_state(score, t)
@@ -424,8 +434,10 @@ class SnowballFight(commands.Cog):
         async with self.lock(ctx.guild.id):
             s = await self.config.guild(ctx.guild).all()
             d = await self.config.member(ctx.author).all()
-            if not s['enabled'] or not d['joined']:
-                return await ctx.send('You need an active event, cocoa and previously lost points.')
+            if not s['enabled']:
+                return await ctx.send('Cocoa recovery is disabled.')
+            if s['require_join'] and not d['joined']:
+                return await ctx.send('Join the snowball fight before using cocoa.')
             amount = 0
             async with hunt.config.member(ctx.author).score() as score:
                 state = self.combat_state(score, d)
@@ -457,6 +469,7 @@ class SnowballFight(commands.Cog):
     def settings_text(settings, *, channel_limit=30):
         status = 'on' if settings['enabled'] else 'off'
         audit = f'<#{settings["audit"]}>' if settings['audit'] else 'Off'
+        participation = 'Join required' if settings['require_join'] else 'Open to everyone'
         channels = settings['channels']
         channel_list = '\n'.join(f'- <#{channel_id}>' for channel_id in channels[:channel_limit])
         if not channel_list:
@@ -467,7 +480,8 @@ class SnowballFight(commands.Cog):
             '**SnowballFight settings**\n'
             f'Snowball fights are **{status}**. '
             f'The drop interval is **{settings["minimum"]}–{settings["maximum"]} seconds**.\n'
-            f'**Audit channel** {audit}\n\n'
+            f'**Audit channel** {audit}\n'
+            f'**Participation** {participation}\n\n'
             f'**Drop and combat channels**\n{channel_list}'
         )
 
@@ -564,6 +578,21 @@ class SnowballFight(commands.Cog):
         async with self.lock(guild.id):
             await self.config.guild(guild).enabled.set(False)
         return 'Snowball fights and cocoa recovery disabled.'
+
+    async def set_join_required(self, guild, required=None):
+        async with self.lock(guild.id), self.config.guild(guild).all() as settings:
+            if required is None:
+                required = not settings['require_join']
+            settings['require_join'] = required
+        if required:
+            return 'Players must now join before participating in SnowballFight.'
+        return 'Everyone can now participate in SnowballFight without joining.'
+
+    @snow.command(name='requirejoin', with_app_command=False)
+    @commands.admin_or_permissions(administrator=True)
+    async def require_join(self, ctx, required: bool):
+        """Set whether players must join before participating."""
+        await ctx.send(await self.set_join_required(ctx.guild, required))
 
     @snow.command(name='start', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
