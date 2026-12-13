@@ -1,12 +1,17 @@
 import asyncio
+import io
 import logging
 import random
 import re
 import time
 import unicodedata
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import BadZipFile, ZipFile
+
 import discord
 from redbot.core import commands, Config
+from redbot.core.data_manager import cog_data_path
 from redbot.core.utils.chat_formatting import pagify
 
 ASSETS = Path(__file__).parent / 'assets'
@@ -21,6 +26,7 @@ GIFT_EMOJI_LIMIT = 64
 GIFT_SENDER_LIMIT = 50
 GIFT_MESSAGE_LIMIT = 1000
 GIFT_LIFETIME = 60
+THUMBNAIL_LIMIT = 512 * 1024
 GIFT_CLEANUP_RETRY = 300
 DROP_CHANNEL_TYPES = [
     discord.ChannelType.text,
@@ -29,6 +35,18 @@ DROP_CHANNEL_TYPES = [
     discord.ChannelType.private_thread,
     discord.ChannelType.news_thread,
 ]
+
+
+def thumbnail_extension(data: bytes) -> str | None:
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'png'
+    if data.startswith(b'\xff\xd8\xff'):
+        return 'jpg'
+    if data.startswith((b'GIF87a', b'GIF89a')):
+        return 'gif'
+    if data.startswith(b'RIFF') and data[8:12] == b'WEBP':
+        return 'webp'
+    return None
 
 
 class HolidayHuntPanel(discord.ui.View):
@@ -362,6 +380,7 @@ class HolidayHunt(commands.Cog):
     """Christmas gift hunt for The Gayborhood."""
     def __init__(self, bot):
         self.bot = bot
+        self.thumbnail_dir = cog_data_path(self)
         self.config = Config.get_conf(self, identifier=763920184651, force_registration=True)
         self.config.register_global(pending_gifts={})
         self.config.register_guild(
@@ -415,6 +434,36 @@ class HolidayHunt(commands.Cog):
             return discord.File(path, filename=name)
         return None
 
+    def thumbnail_path(self, guild):
+        return self.thumbnail_dir / f'gift-thumbnail-{guild.id}.zip'
+
+    def gift_thumbnail(self, embed, channel):
+        guild = channel.guild
+        if not channel.permissions_for(guild.me).attach_files:
+            return None
+
+        try:
+            with ZipFile(self.thumbnail_path(guild)) as archive:
+                images = archive.infolist()
+                if not images:
+                    return None
+                image = random.choice(images)
+                if image.file_size > THUMBNAIL_LIMIT:
+                    return None
+                data = archive.read(image)
+        except FileNotFoundError:
+            return None
+        except (BadZipFile, OSError):
+            log.warning('Could not read HolidayHunt thumbnails in guild %s.', guild.id, exc_info=True)
+            return None
+
+        extension = thumbnail_extension(data)
+        if extension is None:
+            return None
+        filename = f'gift-thumbnail.{extension}'
+        embed.set_thumbnail(url=f'attachment://{filename}')
+        return discord.File(io.BytesIO(data), filename=filename)
+
     async def drop(self, channel, *, actor=None):
         settings = await self.config.guild(channel.guild).all()
         name = settings['gift_name']
@@ -427,8 +476,10 @@ class HolidayHunt(commands.Cog):
             color=0xB22222,
         )
         embed.set_footer(text='Ho Ho Homo • The Gayborhood')
-        file = self.art(embed, 'gift_drop.gif')
-        kwargs = {'file':file} if file else {}
+        art = self.art(embed, 'gift_drop.gif')
+        thumbnail = self.gift_thumbnail(embed, channel)
+        files = [file for file in (art, thumbnail) if file is not None]
+        kwargs = {'files': files} if files else {}
         message = await channel.send(embed=embed, view=view, **kwargs)
         self.views.add(view)
         expires_at = message.created_at.timestamp() + GIFT_LIFETIME
@@ -743,6 +794,58 @@ class HolidayHunt(commands.Cog):
     async def disable_log_channel(self, ctx):
         """Turn off HolidayHunt logs for this server."""
         await ctx.send(await self.configure_log_channel(ctx.guild, 0))
+
+    @holiday.command(name='thumbnail', with_app_command=False)
+    @commands.guild_only()
+    @commands.admin_or_permissions(administrator=True)
+    async def thumbnail(self, ctx, action: str = ''):
+        """Attach images for gift drop thumbnails, or use clear."""
+        path = self.thumbnail_path(ctx.guild)
+        attachments = ctx.message.attachments
+        command = f'{ctx.clean_prefix}holiday thumbnail'
+        if action.casefold() == 'clear' and not attachments:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                await ctx.send('I could not remove the saved thumbnails.')
+                return
+            await ctx.send('HolidayHunt drop thumbnails cleared.')
+            return
+        if action:
+            await ctx.send(f'Attach images to `{command}` or use `{command} clear`.')
+            return
+        if not attachments:
+            status = 'set' if path.is_file() else 'not set'
+            await ctx.send(f'HolidayHunt drop thumbnails are {status}. Attach images to `{command}` to replace the current set.')
+            return
+
+        images = []
+        for index, attachment in enumerate(attachments, 1):
+            if attachment.size > THUMBNAIL_LIMIT:
+                await ctx.send(f'Image {index} is too large. Use images no larger than 512 KiB each.')
+                return
+            try:
+                data = await attachment.read()
+            except (discord.HTTPException, OSError):
+                await ctx.send(f'I could not download image {index}. Try uploading the batch again.')
+                return
+            extension = thumbnail_extension(data)
+            if len(data) > THUMBNAIL_LIMIT or extension is None:
+                await ctx.send(f'Image {index} must be a PNG, JPEG, GIF, or WebP no larger than 512 KiB.')
+                return
+            images.append((f'{index}.{extension}', data))
+
+        try:
+            with TemporaryDirectory(dir=self.thumbnail_dir) as directory:
+                temporary_path = Path(directory) / path.name
+                with ZipFile(temporary_path, 'w') as archive:
+                    for filename, data in images:
+                        archive.writestr(filename, data)
+                temporary_path.replace(path)
+        except OSError:
+            await ctx.send('I could not save the thumbnails. Try again later.')
+            return
+        await ctx.send(f'Saved {len(images)} HolidayHunt drop thumbnail(s).')
 
     @holiday.command(name='appearance', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
