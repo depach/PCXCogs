@@ -128,6 +128,11 @@ class SnowballFightPanel(discord.ui.View):
         feedback = await self.cog.set_join_required(interaction.guild)
         await self.refresh(interaction, feedback)
 
+    @discord.ui.button(label='Snow Daddy Immunity', style=discord.ButtonStyle.secondary, row=4)
+    async def shield_immunity(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        minutes = await self.cog.config.guild(interaction.guild).shield_immunity_minutes()
+        await interaction.response.send_modal(SnowballShieldImmunity(self, minutes))
+
 
 class SnowballInterval(discord.ui.Modal, title='Snowball drop interval'):
     def __init__(self, panel, settings):
@@ -153,4 +158,27 @@ class SnowballInterval(discord.ui.Modal, title='Snowball drop interval'):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         feedback = await self.panel.cog.set_interval(interaction.guild, minimum, maximum)
+        await self.panel.refresh(interaction, feedback)
+
+
+class SnowballShieldImmunity(discord.ui.Modal, title='Snow Daddy immunity'):
+    def __init__(self, panel, minutes):
+        super().__init__(timeout=300)
+        self.panel = panel
+        self.minutes = discord.ui.TextInput(
+            label='Minutes after a shield block', default=str(minutes), placeholder='720 minutes = 12 hours',
+        )
+        self.add_item(self.minutes)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await self.panel.interaction_check(interaction)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            minutes = int(self.minutes.value)
+        except ValueError:
+            await interaction.response.send_message('Enter a whole number of minutes.', ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        feedback = await self.panel.cog.set_shield_immunity(interaction.guild, minutes)
         await self.panel.refresh(interaction, feedback)

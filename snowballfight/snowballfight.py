@@ -76,7 +76,7 @@ class SnowballFight(commands.Cog):
         self.bot = bot
         self.artwork_dir = cog_data_path(self)
         self.config = Config.get_conf(self, identifier=763920184652, force_registration=True)
-        self.config.register_guild(enabled=False, channels=[], minimum=300, maximum=900, audit=0, damage=15, critical=30, recovery=25, cooldown=300, immunity=900, bonus=20, require_join=False)
+        self.config.register_guild(enabled=False, channels=[], minimum=300, maximum=900, audit=0, damage=15, critical=30, recovery=25, cooldown=300, immunity=900, shield_immunity_minutes=720, bonus=20, require_join=False)
         self.config.register_member(joined=False, snowballs=0, cocoa=0, shield=0, lost=0, last_throw=0, protected_until=0)
         self.config.register_global(pending_drops={})
         self.locks = {}
@@ -401,11 +401,12 @@ class SnowballFight(commands.Cog):
                 try:
                     async with target_score() as score:
                         state = self.combat_state(score, t)
-                        state['protected_until'] = now + s['immunity']
                         if state['shield']:
                             state['shield'] = 0
+                            state['protected_until'] = now + s['shield_immunity_minutes'] * 60
                             title = '🛡️ Not on Daddy’s watch!'
                         else:
+                            state['protected_until'] = now + s['immunity']
                             points_before = score['points']
                             loss = min(max(0, points_before), damage)
                             points_after = points_before - loss
@@ -481,7 +482,8 @@ class SnowballFight(commands.Cog):
             f'Snowball fights are **{status}**. '
             f'The drop interval is **{settings["minimum"]}–{settings["maximum"]} seconds**.\n'
             f'**Audit channel** {audit}\n'
-            f'**Participation** {participation}\n\n'
+            f'**Participation** {participation}\n'
+            f'**Snow Daddy immunity** {settings["shield_immunity_minutes"]} minutes\n\n'
             f'**Drop and combat channels**\n{channel_list}'
         )
 
@@ -593,6 +595,19 @@ class SnowballFight(commands.Cog):
     async def require_join(self, ctx, required: bool):
         """Set whether players must join before participating."""
         await ctx.send(await self.set_join_required(ctx.guild, required))
+
+    async def set_shield_immunity(self, guild, minutes):
+        if minutes < 0:
+            return 'Enter zero or more minutes for Snow Daddy immunity.'
+        async with self.lock(guild.id), self.config.guild(guild).all() as settings:
+            settings['shield_immunity_minutes'] = minutes
+        return f'Snow Daddy immunity set to {minutes} minute(s) after a shield block.'
+
+    @snow.command(name='shieldimmunity', with_app_command=False)
+    @commands.admin_or_permissions(administrator=True)
+    async def shield_immunity(self, ctx, minutes: int):
+        """Set immunity after a Snow Daddy shield block, in minutes."""
+        await ctx.send(await self.set_shield_immunity(ctx.guild, minutes))
 
     @snow.command(name='start', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
