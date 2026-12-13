@@ -50,6 +50,14 @@ def thumbnail_extension(data: bytes) -> str | None:
     return None
 
 
+def attach_thumbnail(embed, thumbnail):
+    if thumbnail is None:
+        return None
+    filename, data = thumbnail
+    embed.set_thumbnail(url=f'attachment://{filename}')
+    return discord.File(io.BytesIO(data), filename=filename)
+
+
 class HolidayHuntPanel(discord.ui.View):
     """Interactive server settings for automatic gift drops."""
 
@@ -301,6 +309,7 @@ class Gift(discord.ui.View):
         if not isinstance(emoji, str):
             self.claim.emoji = emoji
         self.claimed = False
+        self.thumbnail = None
         self.expired = False
         self.claim_lock = asyncio.Lock()
 
@@ -350,15 +359,10 @@ class Gift(discord.ui.View):
         button.label = f'{self.label_prefix}{self.name} Claimed'
         embed = discord.Embed(title=f'{self.emoji_text} {rarity} {self.name}!', description=f'{interaction.user.mention} earned **{points} Christmas points!**', color=0x228B22)
         try:
-            attachments = [
-                attachment for attachment in interaction.message.attachments
-                if attachment.filename.startswith(f'{GIFT_THUMBNAIL_NAME}.')
-            ]
-            if attachments:
-                embed.set_thumbnail(url=f'attachment://{attachments[0].filename}')
+            thumbnail = attach_thumbnail(embed, self.thumbnail)
+            self.thumbnail = None
             file = self.cog.art(embed, f'gift_{rarity.lower()}.png')
-            if file is not None:
-                attachments.append(file)
+            attachments = [attachment for attachment in (file, thumbnail) if attachment is not None]
             await interaction.edit_original_response(embed=embed, view=self, attachments=attachments)
         except (discord.HTTPException, OSError):
             log.warning('Could not update claimed gift on message %s.', interaction.message.id, exc_info=True)
@@ -446,7 +450,7 @@ class HolidayHunt(commands.Cog):
     def thumbnail_path(self, guild):
         return self.thumbnail_dir / f'gift-thumbnail-{guild.id}.zip'
 
-    def gift_thumbnail(self, embed, channel):
+    def gift_thumbnail(self, channel):
         guild = channel.guild
         if not channel.permissions_for(guild.me).attach_files:
             return None
@@ -469,9 +473,7 @@ class HolidayHunt(commands.Cog):
         extension = thumbnail_extension(data)
         if extension is None:
             return None
-        filename = f'{GIFT_THUMBNAIL_NAME}.{extension}'
-        embed.set_thumbnail(url=f'attachment://{filename}')
-        return discord.File(io.BytesIO(data), filename=filename)
+        return f'{GIFT_THUMBNAIL_NAME}.{extension}', data
 
     async def drop(self, channel, *, actor=None):
         settings = await self.config.guild(channel.guild).all()
@@ -486,7 +488,8 @@ class HolidayHunt(commands.Cog):
         )
         embed.set_footer(text='Ho Ho Homo • The Gayborhood')
         art = self.art(embed, 'gift_drop.gif')
-        thumbnail = self.gift_thumbnail(embed, channel)
+        view.thumbnail = self.gift_thumbnail(channel)
+        thumbnail = attach_thumbnail(embed, view.thumbnail)
         files = [file for file in (art, thumbnail) if file is not None]
         kwargs = {'files': files} if files else {}
         message = await channel.send(embed=embed, view=view, **kwargs)
