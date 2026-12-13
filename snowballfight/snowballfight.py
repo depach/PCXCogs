@@ -119,13 +119,13 @@ class SnowballFight(commands.Cog):
                 return await self.award(member, 'snowball')
         return 0
 
-    async def send_art(self, channel, title, description, filename, **kwargs):
+    async def send_art(self, destination, title, description, filename, **kwargs):
         embed = discord.Embed(title=title, description=description, color=0x91C9EF)
         path = ASSETS / filename
         if path.is_file():
             embed.set_image(url=f'attachment://{filename}')
             kwargs['file'] = discord.File(path, filename=filename)
-        return await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
+        return await destination.send(embed=embed, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
 
     async def drop(self, channel, item=None):
         item = item or random.choices([i[0] for i in ITEMS], weights=[i[1] for i in ITEMS])[0]
@@ -187,26 +187,34 @@ class SnowballFight(commands.Cog):
             and (permissions.attach_files or not any((ASSETS / file).is_file() for file in artwork))
         )
 
-    @commands.group(name='snow', invoke_without_command=True)
+    @commands.hybrid_group(name='snow')
     @commands.guild_only()
-    async def snow(self, ctx):
+    @discord.app_commands.guild_only()
+    async def snow(self, ctx: commands.Context):
         """Snowball fight commands."""
-        await ctx.send_help()
+        if ctx.invoked_subcommand is None:
+            await ctx.send_help()
 
     @snow.command(name='join')
-    async def join(self, ctx):
+    async def join(self, ctx: commands.Context):
+        """Join the snowball fight."""
+        await ctx.defer()
         async with self.lock(ctx.guild.id):
             await self.config.member(ctx.author).joined.set(True)
         await ctx.send('❄️ You joined the snowball fight!')
 
     @snow.command(name='leave')
-    async def leave(self, ctx):
+    async def leave(self, ctx: commands.Context):
+        """Leave the snowball fight and keep your inventory."""
+        await ctx.defer()
         async with self.lock(ctx.guild.id):
             await self.config.member(ctx.author).joined.set(False)
         await ctx.send('You left the snowball fight. Your inventory is retained.')
 
     @snow.command(name='inventory')
-    async def inventory(self, ctx):
+    async def inventory(self, ctx: commands.Context):
+        """Check your items and recoverable points."""
+        await ctx.defer(ephemeral=True)
         hunt = self.hunt()
         if hunt is None:
             return await ctx.send('Load HolidayHunt to view your inventory.')
@@ -217,7 +225,9 @@ class SnowballFight(commands.Cog):
         await ctx.send(f"❄️ Snowballs: {data['snowballs']} | ☕ Cocoa: {state['cocoa']} | 🛡️ Snow Daddy: {state['shield']} | Recoverable points: {state['lost']}")
 
     @snow.command(name='throw')
-    async def throw(self, ctx, target: discord.Member):
+    async def throw(self, ctx: commands.Context, target: discord.Member):
+        """Throw a snowball at another player."""
+        await ctx.defer()
         hunt = self.hunt()
         if not hunt or target.bot or target == ctx.author:
             return await ctx.send('Invalid target or HolidayHunt is not loaded.')
@@ -268,10 +278,12 @@ class SnowballFight(commands.Cog):
                     raise
         desc = f'{ctx.author.mention} threw a snowball at {target.mention}. **{loss} points lost.**'
         await self.audit(ctx.guild, f'{ctx.author.id} -> {target.id}: {title}; loss={loss}')
-        await self.send_art(ctx.channel, title, desc, art)
+        await self.send_art(ctx, title, desc, art)
 
     @snow.command(name='cocoa')
-    async def cocoa(self, ctx):
+    async def cocoa(self, ctx: commands.Context):
+        """Use hot cocoa to recover points lost in the snowball fight."""
+        await ctx.defer()
         hunt = self.hunt()
         if not hunt:
             return await ctx.send('HolidayHunt is not loaded.')
@@ -291,7 +303,7 @@ class SnowballFight(commands.Cog):
             if not amount:
                 return await ctx.send('You need an active event, cocoa and previously lost points.')
         await self.audit(ctx.guild, f'{ctx.author.id}: cocoa restored {amount}')
-        await self.send_art(ctx.channel, '☕ Warm and toasty!', f'Restored **{amount} points**.', 'hot_cocoa.png')
+        await self.send_art(ctx, '☕ Warm and toasty!', f'Restored **{amount} points**.', 'hot_cocoa.png')
 
     async def audit(self, guild, text):
         channel = guild.get_channel(await self.config.guild(guild).audit())
@@ -319,7 +331,7 @@ class SnowballFight(commands.Cog):
             f'**Drop and combat channels**\n{channel_list}'
         )
 
-    @snow.command(name='panel', aliases=['settingspanel'])
+    @snow.command(name='panel', with_app_command=False, aliases=['settingspanel'])
     @commands.guild_only()
     @commands.admin_or_permissions(administrator=True)
     async def panel(self, ctx):
@@ -337,7 +349,7 @@ class SnowballFight(commands.Cog):
             self.views.discard(view)
             raise
 
-    @snow.command(name='settings')
+    @snow.command(name='settings', with_app_command=False)
     @commands.guild_only()
     @commands.admin_or_permissions(administrator=True)
     async def show_settings(self, ctx):
@@ -413,19 +425,19 @@ class SnowballFight(commands.Cog):
             await self.config.guild(guild).enabled.set(False)
         return 'Snowball fights and cocoa recovery disabled.'
 
-    @snow.command(name='start')
+    @snow.command(name='start', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def start(self, ctx, *channels: discord.TextChannel | discord.Thread):
         """Enable snowball fights in the specified channels or the current channel."""
         await ctx.send(await self.start_event(ctx.guild, channels or (ctx.channel,)))
 
-    @snow.command(name='stop')
+    @snow.command(name='stop', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def stop(self, ctx):
         """Disable snowball fights and cocoa recovery."""
         await ctx.send(await self.stop_event(ctx.guild))
 
-    @snow.command(name='drop')
+    @snow.command(name='drop', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def manual(self, ctx, item: str = 'snowball'):
         hunt = self.hunt()
@@ -446,7 +458,7 @@ class SnowballFight(commands.Cog):
             await self.config.guild(guild).audit.set(channel.id if channel else 0)
         return 'Audit channel configured.' if channel else 'Audit logging disabled.'
 
-    @snow.command(name='audit')
+    @snow.command(name='audit', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def audit_channel(self, ctx, channel: discord.TextChannel):
         """Set the channel that receives combat and recovery logs."""
@@ -459,7 +471,7 @@ class SnowballFight(commands.Cog):
             settings['minimum'], settings['maximum'] = minimum, maximum
         return 'Interval updated for the next scheduling cycle.'
 
-    @snow.command(name='interval')
+    @snow.command(name='interval', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def interval(self, ctx, minimum: int, maximum: int):
         """Set the minimum and maximum drop interval in seconds."""
