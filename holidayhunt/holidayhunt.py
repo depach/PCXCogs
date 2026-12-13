@@ -1,4 +1,5 @@
 import asyncio
+import csv
 import io
 import logging
 import random
@@ -976,6 +977,22 @@ class HolidayHunt(commands.Cog):
         await ctx.defer()
         score = await self.config.member(ctx.author).score()
         await ctx.send(f"🎁 {ctx.author.mention}: **{score['points']} points**, {score['gifts']} presents.")
+
+    @holiday.command(name='exportpoints', aliases=['export'], with_app_command=False)
+    @commands.guild_only()
+    @commands.admin_or_permissions(administrator=True)
+    async def export_points(self, ctx):
+        """Download this server's HolidayHunt scores as a CSV."""
+        members = await self.config.all_members(ctx.guild)
+        output = io.StringIO(newline='')
+        writer = csv.writer(output)
+        writer.writerow(('user_id', 'points', 'presents'))
+        for user_id, member in sorted(members.items()):
+            score = member['score']
+            writer.writerow((user_id, score['points'], score['gifts']))
+        await ctx.send(file=discord.File(
+            io.BytesIO(output.getvalue().encode('utf-8')), filename='holidayhunt-points.csv',
+        ))
 
     @holiday.command(name='leaderboard', with_app_command=False)
     async def leaderboard(self, ctx):

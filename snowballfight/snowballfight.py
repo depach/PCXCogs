@@ -1,4 +1,5 @@
 import asyncio
+import csv
 import io
 import logging
 import random
@@ -369,6 +370,37 @@ class SnowballFight(commands.Cog):
             score = await hunt.config.member(ctx.author).score()
             state = self.combat_state(score, data)
         await ctx.send(f"❄️ Snowballs: {data['snowballs']} | ☕ Cocoa: {state['cocoa']} | 🛡️ Snow Daddy: {state['shield']} | Recoverable points: {state['lost']}")
+
+    @snow.command(name='exportinventory', aliases=['export'], with_app_command=False)
+    @commands.guild_only()
+    @commands.admin_or_permissions(administrator=True)
+    async def export_inventory(self, ctx):
+        """Download this server's SnowballFight inventories as a CSV."""
+        hunt = self.hunt()
+        if hunt is None:
+            return await ctx.send('Load HolidayHunt to export SnowballFight inventories.')
+
+        async with self.lock(ctx.guild.id):
+            inventories = await self.config.all_members(ctx.guild)
+            scores = await hunt.config.all_members(ctx.guild)
+
+        combat_states = {
+            user_id: member['score']['snowballfight']
+            for user_id, member in scores.items() if 'snowballfight' in member['score']
+        }
+        output = io.StringIO(newline='')
+        writer = csv.writer(output)
+        writer.writerow(('user_id', 'snowballs', 'cocoa', 'snow_daddy_shields', 'recoverable_points'))
+        for user_id in sorted(inventories.keys() | combat_states.keys()):
+            inventory = inventories.get(user_id, {})
+            state = combat_states.get(user_id, inventory)
+            writer.writerow((
+                user_id, inventory.get('snowballs', 0), state.get('cocoa', 0),
+                state.get('shield', 0), state.get('lost', 0),
+            ))
+        await ctx.send(file=discord.File(
+            io.BytesIO(output.getvalue().encode('utf-8')), filename='snowballfight-inventory.csv',
+        ))
 
     @snow.command(name='throw')
     async def throw(self, ctx: commands.Context, target: discord.Member):
