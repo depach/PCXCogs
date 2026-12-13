@@ -133,6 +133,12 @@ class SnowballFightPanel(discord.ui.View):
         minutes = await self.cog.config.guild(interaction.guild).shield_immunity_minutes()
         await interaction.response.send_modal(SnowballShieldImmunity(self, minutes))
 
+    @discord.ui.button(label='Toggle Test Mode', style=discord.ButtonStyle.secondary, row=4)
+    async def toggle_test_mode(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        feedback = await self.cog.set_test_mode(interaction.guild)
+        await self.refresh(interaction, feedback)
+
 
 class SnowballInterval(discord.ui.Modal, title='Snowball drop interval'):
     def __init__(self, panel, settings):

@@ -20,6 +20,7 @@ ARTWORK_LIMIT = 512 * 1024
 SNOW_EMBED_COLOR = 0x91C9EF
 DROP_LIFETIME = 60
 DROP_CLEANUP_RETRY = 300
+TEST_IMMUNITY_SECONDS = 120
 ITEMS = [('snowball', 65), ('stash', 15), ('cocoa', 10), ('shield', 10)]
 TITLES = {'snowball':'❄️ Snowball!', 'stash':'☃️ Snowball stash!', 'cocoa':"☕ Baby, It's Cold Outside!", 'shield':"🛡️ Who's Your Snow Daddy?"}
 
@@ -76,7 +77,7 @@ class SnowballFight(commands.Cog):
         self.bot = bot
         self.artwork_dir = cog_data_path(self)
         self.config = Config.get_conf(self, identifier=763920184652, force_registration=True)
-        self.config.register_guild(enabled=False, channels=[], minimum=300, maximum=900, audit=0, damage=15, critical=30, recovery=25, cooldown=300, immunity=900, shield_immunity_minutes=720, bonus=20, require_join=False)
+        self.config.register_guild(enabled=False, channels=[], minimum=300, maximum=900, audit=0, damage=15, critical=30, recovery=25, cooldown=300, immunity=900, shield_immunity_minutes=720, bonus=20, require_join=False, test_mode_since=0)
         self.config.register_member(joined=False, snowballs=0, cocoa=0, shield=0, lost=0, last_throw=0, protected_until=0)
         self.config.register_global(pending_drops={})
         self.locks = {}
@@ -113,6 +114,14 @@ class SnowballFight(commands.Cog):
             'snowballfight',
             {key: legacy[key] for key in ('cocoa', 'shield', 'lost', 'protected_until')},
         )
+
+    @staticmethod
+    def immunity_expiry(state, test_mode_since):
+        expiry = state['protected_until']
+        if test_mode_since:
+            started = max(test_mode_since, state.get('protection_started_at', 0))
+            expiry = min(expiry, started + TEST_IMMUNITY_SECONDS)
+        return expiry
 
     async def award(self, member, item):
         if item in ('snowball', 'stash'):
@@ -383,7 +392,7 @@ class SnowballFight(commands.Cog):
             score = await target_score()
             state = self.combat_state(score, t)
             cooldown_until = a['last_throw'] + s['cooldown']
-            protected_until = state['protected_until']
+            protected_until = self.immunity_expiry(state, s['test_mode_since'])
             blockers = []
             if now < cooldown_until:
                 blockers.append(f'You can throw again <t:{cooldown_until}:R>.')
@@ -412,16 +421,20 @@ class SnowballFight(commands.Cog):
                         if state['shield']:
                             shield_blocked = True
                             state['shield'] = 0
-                            state['protected_until'] = now + s['shield_immunity_minutes'] * 60
+                            immunity = s['shield_immunity_minutes'] * 60
                             title = '🛡️ Not on Daddy’s watch!'
                         else:
-                            state['protected_until'] = now + s['immunity']
+                            immunity = s['immunity']
                             points_before = score['points']
                             loss = min(max(0, points_before), damage)
                             points_after = points_before - loss
                             score['points'] = points_after
                             state['lost'] += loss
                             title = '💥 Critical hit!' if roll >= 90 else '🎯 Direct hit!'
+                        if s['test_mode_since']:
+                            immunity = TEST_IMMUNITY_SECONDS
+                        state['protection_started_at'] = now
+                        state['protected_until'] = now + immunity
                 except Exception:
                     async with attacker.all() as data:
                         data['snowballs'] += 1
@@ -480,6 +493,7 @@ class SnowballFight(commands.Cog):
         status = 'on' if settings['enabled'] else 'off'
         audit = f'<#{settings["audit"]}>' if settings['audit'] else 'Off'
         participation = 'Join required' if settings['require_join'] else 'Open to everyone'
+        test_mode = 'On (2-minute immunity)' if settings['test_mode_since'] else 'Off'
         channels = settings['channels']
         channel_list = '\n'.join(f'- <#{channel_id}>' for channel_id in channels[:channel_limit])
         if not channel_list:
@@ -492,7 +506,8 @@ class SnowballFight(commands.Cog):
             f'The drop interval is **{settings["minimum"]}–{settings["maximum"]} seconds**.\n'
             f'**Audit channel** {audit}\n'
             f'**Participation** {participation}\n'
-            f'**Snow Daddy immunity** {settings["shield_immunity_minutes"]} minutes\n\n'
+            f'**Snow Daddy immunity** {settings["shield_immunity_minutes"]} minutes\n'
+            f'**Test mode** {test_mode}\n\n'
             f'**Drop and combat channels**\n{channel_list}'
         )
 
@@ -617,6 +632,22 @@ class SnowballFight(commands.Cog):
     async def shield_immunity(self, ctx, minutes: int):
         """Set immunity after a Snow Daddy shield block, in minutes."""
         await ctx.send(await self.set_shield_immunity(ctx.guild, minutes))
+
+    async def set_test_mode(self, guild, enabled=None):
+        async with self.lock(guild.id), self.config.guild(guild).all() as settings:
+            active_since = settings['test_mode_since']
+            if enabled is None:
+                enabled = not active_since
+            settings['test_mode_since'] = (active_since or int(time.time())) if enabled else 0
+        if enabled:
+            return 'SnowballFight test mode is on. Immunity lasts 2 minutes.'
+        return 'SnowballFight test mode is off. Normal immunity durations apply.'
+
+    @snow.command(name='testmode', with_app_command=False)
+    @commands.admin_or_permissions(administrator=True)
+    async def test_mode(self, ctx, enabled: bool):
+        """Turn the two-minute immunity test mode on or off."""
+        await ctx.send(await self.set_test_mode(ctx.guild, enabled))
 
     @snow.command(name='start', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
