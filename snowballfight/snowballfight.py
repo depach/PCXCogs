@@ -5,6 +5,7 @@ import random
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from zipfile import BadZipFile, ZipFile
 
 import discord
 from redbot.core import commands, Config
@@ -142,16 +143,31 @@ class SnowballFight(commands.Cog):
     def artwork_path(self, guild):
         return self.artwork_dir / f'snowball-artwork-{guild.id}.image'
 
+    def read_artwork(self, guild):
+        with self.artwork_path(guild).open('rb') as source:
+            prefix = source.read(4)
+            source.seek(0)
+            if prefix != b'PK\x03\x04':
+                # Older uploads are stored as a single image.
+                return source.read(ARTWORK_LIMIT + 1)
+            with ZipFile(source) as archive:
+                images = archive.infolist()
+                if images:
+                    image = random.choice(images)
+                    if image.file_size <= ARTWORK_LIMIT:
+                        return archive.read(image)
+            return b''
+
     async def send_art(self, destination, title, description, **kwargs):
         embed = discord.Embed(title=title, description=description, color=0x91C9EF)
         channel = destination.channel if isinstance(destination, commands.Context) else destination
         guild = channel.guild
         if channel.permissions_for(guild.me).attach_files:
             try:
-                data = self.artwork_path(guild).read_bytes()
+                data = self.read_artwork(guild)
             except FileNotFoundError:
                 pass
-            except OSError:
+            except (BadZipFile, OSError):
                 log.warning('Could not read SnowballFight artwork in guild %s.', guild.id, exc_info=True)
             else:
                 extension = artwork_extension(data)
@@ -579,7 +595,7 @@ class SnowballFight(commands.Cog):
     @commands.guild_only()
     @commands.admin_or_permissions(administrator=True)
     async def artwork(self, ctx, action: str = ''):
-        """Attach an image to set the artwork for all snowball embeds, or use clear."""
+        """Attach images to replace the random artwork selection, or use clear."""
         path = self.artwork_path(ctx.guild)
         attachments = ctx.message.attachments
         command = f'{ctx.clean_prefix}snow artwork'
@@ -591,36 +607,44 @@ class SnowballFight(commands.Cog):
                 return
             await ctx.send('SnowballFight artwork cleared.')
             return
-        if action or len(attachments) > 1:
-            await ctx.send(f'Attach one image to `{command}` or use `{command} clear`.')
+        if action:
+            await ctx.send(f'Attach images to `{command}` or use `{command} clear`.')
             return
         if not attachments:
             status = 'set' if path.is_file() else 'not set'
-            await ctx.send(f'SnowballFight artwork is {status}. Attach an image to `{command}` to set or replace it.')
+            await ctx.send(f'SnowballFight artwork is {status}. Attach images to `{command}` to replace the current set.')
             return
 
-        attachment = attachments[0]
-        if attachment.size > ARTWORK_LIMIT:
-            await ctx.send('Use an image no larger than 512 KiB.')
-            return
-        try:
-            data = await attachment.read()
-        except (discord.HTTPException, OSError):
-            await ctx.send('I could not download that attachment. Try uploading it again.')
-            return
-        if len(data) > ARTWORK_LIMIT or artwork_extension(data) is None:
-            await ctx.send('Upload a PNG, JPEG, GIF, or WebP image no larger than 512 KiB.')
-            return
+        images = []
+        for index, attachment in enumerate(attachments, 1):
+            if attachment.size > ARTWORK_LIMIT:
+                await ctx.send(f'Image {index} is too large. Use images no larger than 512 KiB each.')
+                return
+            try:
+                data = await attachment.read()
+            except (discord.HTTPException, OSError):
+                await ctx.send(f'I could not download image {index}. Try uploading the batch again.')
+                return
+            extension = artwork_extension(data)
+            if len(data) > ARTWORK_LIMIT or extension is None:
+                await ctx.send(f'Image {index} must be a PNG, JPEG, GIF, or WebP no larger than 512 KiB.')
+                return
+            images.append((f'{index}.{extension}', data))
 
         try:
             with TemporaryDirectory(dir=self.artwork_dir) as directory:
                 temporary_path = Path(directory) / path.name
-                temporary_path.write_bytes(data)
+                with ZipFile(temporary_path, 'w') as archive:
+                    for filename, data in images:
+                        archive.writestr(filename, data)
                 temporary_path.replace(path)
         except OSError:
             await ctx.send('I could not save the artwork. Try again later.')
             return
-        await ctx.send('SnowballFight artwork saved. It will appear where I can attach files.')
+        await ctx.send(
+            f'Saved {len(images)} SnowballFight artwork image(s). '
+            'Each embed picks one at random where I can attach files.'
+        )
 
     @snow.command(name='audit', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
