@@ -21,6 +21,7 @@ class Drop(discord.ui.View):
         super().__init__(timeout=60)
         self.cog, self.item, self.message = cog, item, None
         self.claimed = False
+        self.audit_task = None
         self.collect.label = 'Protect Me, Daddy!' if item == 'shield' else 'Collect'
 
     @discord.ui.button(label='Collect', style=discord.ButtonStyle.primary)
@@ -48,13 +49,31 @@ class Drop(discord.ui.View):
         await interaction.followup.send('Added to your inventory!', ephemeral=True)
 
     async def on_timeout(self):
-        for button in self.children:
-            button.disabled = True
-        if self.message:
-            try:
-                await self.message.edit(content='❄️ This collectible expired.', view=self)
-            except discord.HTTPException:
-                pass
+        if self.message is None:
+            return
+        async with self.cog.lock(self.message.guild.id):
+            if self.claimed:
+                return
+            for button in self.children:
+                button.disabled = True
+        try:
+            await self.message.edit(content='❄️ This collectible expired.', view=self)
+        except discord.HTTPException:
+            pass
+
+        if self.audit_task is not None:
+            entry = await asyncio.shield(self.audit_task)
+            if entry is not None:
+                try:
+                    await entry.edit(
+                        content=f'{entry.content} · **Expired**',
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except discord.NotFound:
+                    pass
+                except discord.HTTPException:
+                    log.warning('Could not update expired snowball drop log %s.', entry.id, exc_info=True)
+
 
 class SnowballFight(commands.Cog):
     def __init__(self, bot):
@@ -127,12 +146,19 @@ class SnowballFight(commands.Cog):
             kwargs['file'] = discord.File(path, filename=filename)
         return await destination.send(embed=embed, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
 
-    async def drop(self, channel, item=None):
+    async def drop(self, channel, item=None, *, actor=None):
         item = item or random.choices([i[0] for i in ITEMS], weights=[i[1] for i in ITEMS])[0]
         self.views = {v for v in self.views if not v.is_finished()}
         view = Drop(self, item)
         view.message = await self.send_art(channel, TITLES[item], 'First eligible player to claim wins!', ART[item], view=view)
         self.views.add(view)
+        source = f'Manual drop by {actor.mention}' if actor is not None else 'Automatic drop'
+        view.audit_task = asyncio.create_task(self.audit(
+            channel.guild,
+            f'**Collectible dropped** in <#{channel.id}>. {TITLES[item]} · {source} · '
+            f'[View drop]({view.message.jump_url})',
+        ))
+        await asyncio.shield(view.audit_task)
 
     async def loop(self):
         await self.bot.wait_until_red_ready()
@@ -315,12 +341,14 @@ class SnowballFight(commands.Cog):
         await self.send_art(ctx, '☕ Warm and toasty!', f'Restored **{amount} points**.', 'hot_cocoa.png')
 
     async def audit(self, guild, text):
-        channel = guild.get_channel(await self.config.guild(guild).audit())
-        if channel:
-            try:
-                await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
-            except discord.HTTPException:
-                pass
+        try:
+            channel = guild.get_channel(await self.config.guild(guild).audit())
+            if channel:
+                return await channel.send(
+                    text, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True,
+                )
+        except Exception:
+            log.warning('Could not send a SnowballFight audit log in guild %s.', guild.id, exc_info=True)
 
     @staticmethod
     def settings_text(settings, *, channel_limit=30):
@@ -454,7 +482,7 @@ class SnowballFight(commands.Cog):
             return await ctx.send('Load HolidayHunt and enable the event first. Items: snowball, stash, cocoa, shield.')
         if not self.can_drop_in(hunt, ctx.channel, ctx.me, item):
             return await ctx.send('I need permission to send snowball embeds and any configured artwork here.')
-        await self.drop(ctx.channel, item)
+        await self.drop(ctx.channel, item, actor=ctx.author)
 
     async def configure_audit(self, guild, channel=None):
         if channel is not None:

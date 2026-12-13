@@ -398,7 +398,7 @@ class HolidayHunt(commands.Cog):
         for message_id, record in (await self.config.pending_gifts()).items():
             channel = self.bot.get_partial_messageable(record['channel_id'])
             message = channel.get_partial_message(int(message_id))
-            self.schedule_gift_cleanup(message, record['expires_at'], guild_id=record.get('guild_id'))
+            self.schedule_gift_cleanup(message, record['expires_at'])
         for guild in self.bot.guilds:
             if await self.config.guild(guild).enabled():
                 self.launch(guild)
@@ -433,36 +433,41 @@ class HolidayHunt(commands.Cog):
         self.views.add(view)
         expires_at = message.created_at.timestamp() + GIFT_LIFETIME
         guild_id = channel.guild.id
-        record_task = asyncio.create_task(self.record_gift(message.id, channel.id, guild_id, expires_at))
+        source = f'Manual drop by {actor.mention}' if actor is not None else 'Automatic drop'
+        log_content = f'**Gift dropped** in <#{channel.id}>. {source}'
+        record_task = asyncio.create_task(self.record_gift(message, guild_id, expires_at, log_content))
         self.gift_record_tasks.add(record_task)
         record_task.add_done_callback(self.gift_record_tasks.discard)
-        self.schedule_gift_cleanup(message, expires_at, guild_id=guild_id, view=view, record_task=record_task)
-        source = f'Manual drop by {actor.mention}' if actor is not None else 'Automatic drop'
-        await self.send_gift_log(guild_id, f'**Gift dropped** in <#{channel.id}>. {source} · [View gift]({message.jump_url})')
+        self.schedule_gift_cleanup(message, expires_at, view=view, record_task=record_task)
+        await asyncio.shield(record_task)
 
-    async def record_gift(self, message_id, channel_id, guild_id, expires_at):
+    async def record_gift(self, message, guild_id, expires_at, log_content):
+        key = str(message.id)
         try:
             async with self.config.pending_gifts() as pending:
-                pending[str(message_id)] = {
-                    'channel_id': channel_id, 'guild_id': guild_id, 'expires_at': expires_at,
+                pending[key] = {
+                    'channel_id': message.channel.id, 'guild_id': guild_id, 'expires_at': expires_at,
                 }
+            entry = await self.send_gift_log(guild_id, f'{log_content} · [View gift]({message.jump_url})')
+            if entry is not None:
+                async with self.config.pending_gifts() as pending:
+                    pending[key]['log_entry'] = {
+                        'channel_id': entry.channel.id, 'message_id': entry.id, 'content': log_content,
+                    }
         except Exception:
-            log.exception('Could not save cleanup record for gift message %s.', message_id)
+            log.exception('Could not save cleanup record for gift message %s.', message.id)
 
-    def schedule_gift_cleanup(self, message, expires_at, *, guild_id, view=None, record_task=None):
+    def schedule_gift_cleanup(self, message, expires_at, *, view=None, record_task=None):
         if message.id not in self.gift_cleanup_tasks:
             self.gift_cleanup_tasks[message.id] = asyncio.create_task(
-                self.cleanup_gift(message, expires_at, guild_id=guild_id, view=view, record_task=record_task)
+                self.cleanup_gift(message, expires_at, view=view, record_task=record_task)
             )
 
-    async def cleanup_gift(self, message, expires_at, *, guild_id, view, record_task):
+    async def cleanup_gift(self, message, expires_at, *, view, record_task):
         try:
-            if record_task is not None:
-                await asyncio.shield(record_task)
             await asyncio.sleep(max(0, expires_at - time.time()))
             if view is not None:
                 await view.close_for_expiry()
-            removed = False
             while True:
                 try:
                     await message.delete()
@@ -472,14 +477,27 @@ class HolidayHunt(commands.Cog):
                     log.warning('Could not delete expired gift message %s. Will retry.', message.id, exc_info=True)
                     await asyncio.sleep(GIFT_CLEANUP_RETRY)
                 else:
-                    removed = True
                     break
+
+            if record_task is not None:
+                await asyncio.shield(record_task)
+            key = str(message.id)
+            record = (await self.config.pending_gifts()).get(key, {})
+            entry = record.get('log_entry')
+            if entry is not None:
+                channel = self.bot.get_partial_messageable(entry['channel_id'])
+                log_message = channel.get_partial_message(entry['message_id'])
+                try:
+                    await log_message.edit(
+                        content=f'{entry["content"]} · **Expired (deleted)**',
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except discord.NotFound:
+                    pass
+                except discord.HTTPException:
+                    log.warning('Could not update expired gift log for message %s.', message.id, exc_info=True)
             async with self.config.pending_gifts() as pending:
-                pending.pop(str(message.id), None)
-            if removed and guild_id is not None:
-                await self.send_gift_log(
-                    guild_id, f'**Gift expired** in <#{message.channel.id}>. Message `{message.id}` was deleted.'
-                )
+                pending.pop(key, None)
         finally:
             self.gift_cleanup_tasks.pop(message.id, None)
 
@@ -599,7 +617,9 @@ class HolidayHunt(commands.Cog):
             channel_id = await self.config.guild_from_id(guild_id).log_channel()
             if channel_id:
                 channel = self.bot.get_partial_messageable(channel_id)
-                await channel.send(content, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True)
+                return await channel.send(
+                    content, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True,
+                )
         except Exception:
             log.warning('Could not send a HolidayHunt log in guild %s.', guild_id, exc_info=True)
 
