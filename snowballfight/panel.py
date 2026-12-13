@@ -88,7 +88,7 @@ class SnowballFightPanel(discord.ui.View):
         await self.refresh(interaction, await self.cog.start_event(interaction.guild))
 
     @discord.ui.button(label='Stop', style=discord.ButtonStyle.danger, row=2)
-    async def stop(self, interaction: discord.Interaction, _button: discord.ui.Button):
+    async def stop_event(self, interaction: discord.Interaction, _button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self.refresh(interaction, await self.cog.stop_event(interaction.guild))
 
