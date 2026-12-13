@@ -1,8 +1,3 @@
-snowball.png
-snowball_stash.png
-hot_cocoa.png
-snow_daddy.png
-snow_daddy_protection.gif
-snowball_hit.gif
-snowball_miss.gif
-snowball_critical.gif
+SnowballFight uses one uploaded image per server for drops, throws, shields, and cocoa.
+Attach a PNG, JPEG, GIF, or WebP up to 512 KiB to the snow artwork command to set or replace it.
+Use snow artwork clear to remove it. The bot needs Attach Files to display it.
