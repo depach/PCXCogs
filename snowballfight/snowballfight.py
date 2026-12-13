@@ -1,22 +1,39 @@
 import asyncio
+import io
 import logging
 import random
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import BadZipFile, ZipFile
+
 import discord
 from redbot.core import commands, Config
+from redbot.core.data_manager import cog_data_path
 from redbot.core.utils.chat_formatting import pagify
 
 from .panel import SnowballFightPanel
 
 log = logging.getLogger(__name__)
 
-ASSETS = Path(__file__).parent / 'assets'
+ARTWORK_LIMIT = 512 * 1024
 DROP_LIFETIME = 60
 DROP_CLEANUP_RETRY = 300
 ITEMS = [('snowball', 65), ('stash', 15), ('cocoa', 10), ('shield', 10)]
-ART = {'snowball':'snowball.png','stash':'snowball_stash.png','cocoa':'hot_cocoa.png','shield':'snow_daddy.png'}
 TITLES = {'snowball':'❄️ Snowball!', 'stash':'☃️ Snowball stash!', 'cocoa':"☕ Baby, It's Cold Outside!", 'shield':"🛡️ Who's Your Snow Daddy?"}
+
+
+def artwork_extension(data: bytes) -> str | None:
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'png'
+    if data.startswith(b'\xff\xd8\xff'):
+        return 'jpg'
+    if data.startswith((b'GIF87a', b'GIF89a')):
+        return 'gif'
+    if data.startswith(b'RIFF') and data[8:12] == b'WEBP':
+        return 'webp'
+    return None
+
 
 class Drop(discord.ui.View):
     def __init__(self, cog, item):
@@ -56,6 +73,7 @@ class Drop(discord.ui.View):
 class SnowballFight(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.artwork_dir = cog_data_path(self)
         self.config = Config.get_conf(self, identifier=763920184652, force_registration=True)
         self.config.register_guild(enabled=False, channels=[], minimum=300, maximum=900, audit=0, damage=15, critical=30, recovery=25, cooldown=300, immunity=900, bonus=20)
         self.config.register_member(joined=False, snowballs=0, cocoa=0, shield=0, lost=0, last_throw=0, protected_until=0)
@@ -122,12 +140,41 @@ class SnowballFight(commands.Cog):
                 return await self.award(member, 'snowball')
         return 0
 
-    async def send_art(self, destination, title, description, filename, **kwargs):
+    def artwork_path(self, guild):
+        return self.artwork_dir / f'snowball-artwork-{guild.id}.image'
+
+    def read_artwork(self, guild):
+        with self.artwork_path(guild).open('rb') as source:
+            prefix = source.read(4)
+            source.seek(0)
+            if prefix != b'PK\x03\x04':
+                # Older uploads are stored as a single image.
+                return source.read(ARTWORK_LIMIT + 1)
+            with ZipFile(source) as archive:
+                images = archive.infolist()
+                if images:
+                    image = random.choice(images)
+                    if image.file_size <= ARTWORK_LIMIT:
+                        return archive.read(image)
+            return b''
+
+    async def send_art(self, destination, title, description, **kwargs):
         embed = discord.Embed(title=title, description=description, color=0x91C9EF)
-        path = ASSETS / filename
-        if path.is_file():
-            embed.set_image(url=f'attachment://{filename}')
-            kwargs['file'] = discord.File(path, filename=filename)
+        channel = destination.channel if isinstance(destination, commands.Context) else destination
+        guild = channel.guild
+        if channel.permissions_for(guild.me).attach_files:
+            try:
+                data = self.read_artwork(guild)
+            except FileNotFoundError:
+                pass
+            except (BadZipFile, OSError):
+                log.warning('Could not read SnowballFight artwork in guild %s.', guild.id, exc_info=True)
+            else:
+                extension = artwork_extension(data)
+                if extension is not None and len(data) <= ARTWORK_LIMIT:
+                    filename = f'snowball-artwork.{extension}'
+                    embed.set_image(url=f'attachment://{filename}')
+                    kwargs['file'] = discord.File(io.BytesIO(data), filename=filename)
         return await destination.send(embed=embed, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
 
     async def drop(self, channel, item=None, *, actor=None):
@@ -135,7 +182,7 @@ class SnowballFight(commands.Cog):
         self.views = {v for v in self.views if not v.is_finished()}
         view = Drop(self, item)
         message = await self.send_art(
-            channel, TITLES[item], 'First eligible player to claim wins!', ART[item], view=view,
+            channel, TITLES[item], 'First eligible player to claim wins!', view=view,
         )
         self.views.add(view)
         expires_at = message.created_at.timestamp() + DROP_LIFETIME
@@ -256,16 +303,11 @@ class SnowballFight(commands.Cog):
                     log.warning('Could not send snowball drop in channel %s.', channel_id, exc_info=True)
 
     @staticmethod
-    def can_drop_in(hunt, channel, bot_member, item=None):
+    def can_drop_in(hunt, channel, bot_member):
         if not isinstance(channel, (discord.TextChannel, discord.Thread)):
             return False
         permissions = channel.permissions_for(bot_member)
-        artwork = (ART[item],) if item else ART.values()
-        return (
-            hunt.can_send_in(channel, permissions)
-            and permissions.embed_links
-            and (permissions.attach_files or not any((ASSETS / file).is_file() for file in artwork))
-        )
+        return hunt.can_send_in(channel, permissions) and permissions.embed_links
 
     @commands.hybrid_group(name='snow')
     @commands.guild_only()
@@ -337,7 +379,7 @@ class SnowballFight(commands.Cog):
 
             loss = 0
             if not damage:
-                title, art = '💨 Swing and a miss!', 'snowball_miss.gif'
+                title = '💨 Swing and a miss!'
             else:
                 try:
                     async with target_score() as score:
@@ -345,14 +387,14 @@ class SnowballFight(commands.Cog):
                         state['protected_until'] = now + s['immunity']
                         if state['shield']:
                             state['shield'] = 0
-                            title, art = '🛡️ Not on Daddy’s watch!', 'snow_daddy_protection.gif'
+                            title = '🛡️ Not on Daddy’s watch!'
                         else:
                             points_before = score['points']
                             loss = min(max(0, points_before), damage)
                             points_after = points_before - loss
                             score['points'] = points_after
                             state['lost'] += loss
-                            title, art = ('💥 Critical hit!', 'snowball_critical.gif') if roll >= 90 else ('🎯 Direct hit!', 'snowball_hit.gif')
+                            title = '💥 Critical hit!' if roll >= 90 else '🎯 Direct hit!'
                 except Exception:
                     async with attacker.all() as data:
                         data['snowballs'] += 1
@@ -363,7 +405,7 @@ class SnowballFight(commands.Cog):
         if loss:
             audit_message += f' · {points_before} → {points_after} points'
         await self.audit(ctx.guild, audit_message)
-        await self.send_art(ctx, title, desc, art)
+        await self.send_art(ctx, title, desc)
 
     @snow.command(name='cocoa')
     async def cocoa(self, ctx: commands.Context):
@@ -392,7 +434,7 @@ class SnowballFight(commands.Cog):
         await self.audit(
             ctx.guild, f'{ctx.author.id}: cocoa restored {amount} · {points_before} → {points_after} points',
         )
-        await self.send_art(ctx, '☕ Warm and toasty!', f'Restored **{amount} points**.', 'hot_cocoa.png')
+        await self.send_art(ctx, '☕ Warm and toasty!', f'Restored **{amount} points**.')
 
     async def audit(self, guild, text):
         try:
@@ -502,7 +544,7 @@ class SnowballFight(commands.Cog):
         if channels is not None:
             for channel in channels:
                 if not self.can_drop_in(hunt, channel, guild.me):
-                    return f'I need permission to view {channel.mention} and send snowball embeds and any configured artwork there.'
+                    return f'I need permission to view {channel.mention} and send snowball embeds there.'
         async with self.lock(guild.id), self.config.guild(guild).all() as settings:
             if channels is not None:
                 settings['channels'] = list(dict.fromkeys(channel.id for channel in channels))
@@ -532,10 +574,10 @@ class SnowballFight(commands.Cog):
     @commands.admin_or_permissions(administrator=True)
     async def manual(self, ctx, item: str = 'snowball'):
         hunt = self.hunt()
-        if hunt is None or item not in ART or not await self.config.guild(ctx.guild).enabled():
+        if hunt is None or item not in TITLES or not await self.config.guild(ctx.guild).enabled():
             return await ctx.send('Load HolidayHunt and enable the event first. Items: snowball, stash, cocoa, shield.')
-        if not self.can_drop_in(hunt, ctx.channel, ctx.me, item):
-            return await ctx.send('I need permission to send snowball embeds and any configured artwork here.')
+        if not self.can_drop_in(hunt, ctx.channel, ctx.me):
+            return await ctx.send('I need permission to send snowball embeds here.')
         await self.drop(ctx.channel, item, actor=ctx.author)
 
     async def configure_audit(self, guild, channel=None):
@@ -548,6 +590,61 @@ class SnowballFight(commands.Cog):
         async with self.lock(guild.id):
             await self.config.guild(guild).audit.set(channel.id if channel else 0)
         return 'Audit channel configured.' if channel else 'Audit logging disabled.'
+
+    @snow.command(name='artwork', aliases=['thumbnail'], with_app_command=False)
+    @commands.guild_only()
+    @commands.admin_or_permissions(administrator=True)
+    async def artwork(self, ctx, action: str = ''):
+        """Attach images to replace the random artwork selection, or use clear."""
+        path = self.artwork_path(ctx.guild)
+        attachments = ctx.message.attachments
+        command = f'{ctx.clean_prefix}snow artwork'
+        if action.casefold() == 'clear' and not attachments:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                await ctx.send('I could not remove the saved artwork.')
+                return
+            await ctx.send('SnowballFight artwork cleared.')
+            return
+        if action:
+            await ctx.send(f'Attach images to `{command}` or use `{command} clear`.')
+            return
+        if not attachments:
+            status = 'set' if path.is_file() else 'not set'
+            await ctx.send(f'SnowballFight artwork is {status}. Attach images to `{command}` to replace the current set.')
+            return
+
+        images = []
+        for index, attachment in enumerate(attachments, 1):
+            if attachment.size > ARTWORK_LIMIT:
+                await ctx.send(f'Image {index} is too large. Use images no larger than 512 KiB each.')
+                return
+            try:
+                data = await attachment.read()
+            except (discord.HTTPException, OSError):
+                await ctx.send(f'I could not download image {index}. Try uploading the batch again.')
+                return
+            extension = artwork_extension(data)
+            if len(data) > ARTWORK_LIMIT or extension is None:
+                await ctx.send(f'Image {index} must be a PNG, JPEG, GIF, or WebP no larger than 512 KiB.')
+                return
+            images.append((f'{index}.{extension}', data))
+
+        try:
+            with TemporaryDirectory(dir=self.artwork_dir) as directory:
+                temporary_path = Path(directory) / path.name
+                with ZipFile(temporary_path, 'w') as archive:
+                    for filename, data in images:
+                        archive.writestr(filename, data)
+                temporary_path.replace(path)
+        except OSError:
+            await ctx.send('I could not save the artwork. Try again later.')
+            return
+        await ctx.send(
+            f'Saved {len(images)} SnowballFight artwork image(s). '
+            'Each embed picks one at random where I can attach files.'
+        )
 
     @snow.command(name='audit', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
@@ -575,7 +672,7 @@ class SnowballFight(commands.Cog):
             await ctx.send('Load HolidayHunt and enable the snowball fight first.')
             return
         if not self.can_drop_in(hunt, channel, ctx.me):
-            await ctx.send(f'I need permission to view {channel.mention} and send snowball embeds and any configured artwork there.')
+            await ctx.send(f'I need permission to view {channel.mention} and send snowball embeds there.')
             return
 
         for posted in range(number):
