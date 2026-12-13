@@ -365,8 +365,15 @@ class SnowballFight(commands.Cog):
             target_score = hunt.config.member(target).score
             score = await target_score()
             state = self.combat_state(score, t)
-            if now < a['last_throw'] + s['cooldown'] or now < state['protected_until']:
-                return await ctx.send('Attack cooldown or target immunity is active.')
+            cooldown_until = a['last_throw'] + s['cooldown']
+            protected_until = state['protected_until']
+            blockers = []
+            if now < cooldown_until:
+                blockers.append(f'You can throw again <t:{cooldown_until}:R>.')
+            if now < protected_until:
+                blockers.append(f'That player is immune until <t:{protected_until}:t> (<t:{protected_until}:R>).')
+            if blockers:
+                return await ctx.send(' '.join(blockers))
             if score['points'] <= 0:
                 return await ctx.send('That player has no points to lose.')
 
