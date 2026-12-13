@@ -145,11 +145,13 @@ class SnowballFight(commands.Cog):
                 return await self.award(member, 'snowball')
         return 0
 
-    def artwork_path(self, guild):
-        return self.artwork_dir / f'snowball-artwork-{guild.id}.image'
+    def artwork_path(self, guild, *, shield=False):
+        filename = 'snowball-shield-artwork' if shield else 'snowball-artwork'
+        return self.artwork_dir / f'{filename}-{guild.id}.image'
 
-    def read_artwork(self, guild):
-        with self.artwork_path(guild).open('rb') as source:
+    @staticmethod
+    def read_artwork(path):
+        with path.open('rb') as source:
             prefix = source.read(4)
             source.seek(0)
             if prefix != b'PK\x03\x04':
@@ -163,23 +165,28 @@ class SnowballFight(commands.Cog):
                         return archive.read(image)
             return b''
 
-    async def send_art(self, ctx, title, description):
+    async def send_art(self, ctx, title, description, *, shield=False):
         embed = discord.Embed(title=title, description=description, color=SNOW_EMBED_COLOR)
         guild = ctx.guild
         attachment = {}
         if ctx.channel.permissions_for(guild.me).attach_files:
-            try:
-                data = self.read_artwork(guild)
-            except FileNotFoundError:
-                pass
-            except (BadZipFile, OSError):
-                log.warning('Could not read SnowballFight artwork in guild %s.', guild.id, exc_info=True)
-            else:
+            paths = [self.artwork_path(guild)]
+            if shield:
+                paths.insert(0, self.artwork_path(guild, shield=True))
+            for path in paths:
+                try:
+                    data = self.read_artwork(path)
+                except FileNotFoundError:
+                    continue
+                except (BadZipFile, OSError):
+                    log.warning('Could not read SnowballFight artwork %s.', path.name, exc_info=True)
+                    continue
                 extension = artwork_extension(data)
                 if extension is not None and len(data) <= ARTWORK_LIMIT:
                     filename = f'snowball-artwork.{extension}'
                     embed.set_image(url=f'attachment://{filename}')
                     attachment['file'] = discord.File(io.BytesIO(data), filename=filename)
+                    break
         return await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none(), **attachment)
 
     async def drop(self, channel, item=None, *, actor=None):
@@ -395,6 +402,7 @@ class SnowballFight(commands.Cog):
                 data['last_throw'] = now
 
             loss = 0
+            shield_blocked = False
             if not damage:
                 title = '💨 Swing and a miss!'
             else:
@@ -402,6 +410,7 @@ class SnowballFight(commands.Cog):
                     async with target_score() as score:
                         state = self.combat_state(score, t)
                         if state['shield']:
+                            shield_blocked = True
                             state['shield'] = 0
                             state['protected_until'] = now + s['shield_immunity_minutes'] * 60
                             title = '🛡️ Not on Daddy’s watch!'
@@ -423,7 +432,7 @@ class SnowballFight(commands.Cog):
         if loss:
             audit_message += f' · {points_before} → {points_after} points'
         await self.audit(ctx.guild, audit_message)
-        await self.send_art(ctx, title, desc)
+        await self.send_art(ctx, title, desc, shield=shield_blocked)
 
     @snow.command(name='cocoa')
     async def cocoa(self, ctx: commands.Context):
@@ -647,23 +656,35 @@ class SnowballFight(commands.Cog):
     @commands.admin_or_permissions(administrator=True)
     async def artwork(self, ctx, action: str = ''):
         """Attach images to replace the random artwork selection, or use clear."""
-        path = self.artwork_path(ctx.guild)
+        await self.configure_artwork(ctx, action)
+
+    @snow.command(name='shieldartwork', with_app_command=False)
+    @commands.guild_only()
+    @commands.admin_or_permissions(administrator=True)
+    async def shield_artwork(self, ctx, action: str = ''):
+        """Attach images for Snow Daddy shield blocks, or use clear."""
+        await self.configure_artwork(ctx, action, shield=True)
+
+    async def configure_artwork(self, ctx, action, *, shield=False):
+        path = self.artwork_path(ctx.guild, shield=shield)
         attachments = ctx.message.attachments
-        command = f'{ctx.clean_prefix}snow artwork'
+        command_name = 'shieldartwork' if shield else 'artwork'
+        command = f'{ctx.clean_prefix}snow {command_name}'
+        title = 'Snow Daddy shield artwork' if shield else 'SnowballFight artwork'
         if action.casefold() == 'clear' and not attachments:
             try:
                 path.unlink(missing_ok=True)
             except OSError:
                 await ctx.send('I could not remove the saved artwork.')
                 return
-            await ctx.send('SnowballFight artwork cleared.')
+            await ctx.send(f'{title} cleared.')
             return
         if action:
             await ctx.send(f'Attach images to `{command}` or use `{command} clear`.')
             return
         if not attachments:
             status = 'set' if path.is_file() else 'not set'
-            await ctx.send(f'SnowballFight artwork is {status}. Attach images to `{command}` to replace the current set.')
+            await ctx.send(f'{title} is {status}. Attach images to `{command}` to replace the current set.')
             return
 
         images = []
@@ -692,10 +713,7 @@ class SnowballFight(commands.Cog):
         except OSError:
             await ctx.send('I could not save the artwork. Try again later.')
             return
-        await ctx.send(
-            f'Saved {len(images)} SnowballFight artwork image(s). '
-            'Throw and cocoa results pick one at random where I can attach files.'
-        )
+        await ctx.send(f'{title} saved with {len(images)} image(s).')
 
     @snow.command(name='audit', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
