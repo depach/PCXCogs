@@ -69,6 +69,11 @@ class Drop(discord.ui.View):
             pass
         except discord.HTTPException:
             log.warning('Could not update claimed snowball drop %s.', interaction.message.id, exc_info=True)
+        await self.cog.audit(
+            interaction.guild,
+            f'**Collectible claimed** in <#{interaction.channel_id}> by {interaction.user.mention}. '
+            f'**{TITLES[self.item]}** · **+{amount} added to inventory** · Message `{interaction.message.id}`',
+        )
         await interaction.followup.send('Added to your inventory!', ephemeral=True)
 
 
