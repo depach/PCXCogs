@@ -54,12 +54,24 @@ class Drop(discord.ui.View):
                 return await interaction.followup.send('This drop is unavailable.', ephemeral=True)
             if settings['require_join'] and not await self.cog.config.member(interaction.user).joined():
                 return await interaction.followup.send('Join the snowball fight first using the snow join command.', ephemeral=True)
-            amount = await self.cog.award(interaction.user, self.item)
+            before, after = await self.cog.award(interaction.user, self.item)
+            amount = after - before
             if not amount:
                 return await interaction.followup.send('Your inventory is full for this item.', ephemeral=True)
             self.claimed = True
             self.stop()
             button.disabled = True
+        item_name = (
+            'snowballs' if self.item in ('snowball', 'stash')
+            else 'Snow Daddy shields' if self.item == 'shield'
+            else 'cocoa'
+        )
+        await self.cog.audit(
+            interaction.guild,
+            f'**Collectible claimed** in <#{interaction.channel_id}> by {interaction.user.mention}. '
+            f'{TITLES[self.item]} · **+{amount} {item_name}** · **{before} → {after}** · '
+            f'Message `{interaction.message.id}`',
+        )
         try:
             await interaction.message.edit(
                 content=f'{interaction.user.mention} collected {TITLES[self.item]}',
@@ -69,11 +81,6 @@ class Drop(discord.ui.View):
             pass
         except discord.HTTPException:
             log.warning('Could not update claimed snowball drop %s.', interaction.message.id, exc_info=True)
-        await self.cog.audit(
-            interaction.guild,
-            f'**Collectible claimed** in <#{interaction.channel_id}> by {interaction.user.mention}. '
-            f'**{TITLES[self.item]}** · **+{amount} added to inventory** · Message `{interaction.message.id}`',
-        )
         await interaction.followup.send('Added to your inventory!', ephemeral=True)
 
 
@@ -130,23 +137,26 @@ class SnowballFight(commands.Cog):
         return expiry
 
     async def award(self, member, item):
+        """Award an item and return the inventory count before and after."""
         if item in ('snowball', 'stash'):
             count = 1 if item == 'snowball' else 3
             async with self.config.member(member).all() as data:
-                amount = min(count, max(0, 10 - data['snowballs']))
-                data['snowballs'] += amount
-            return amount
+                before = data['snowballs']
+                after = before + min(count, max(0, 10 - before))
+                data['snowballs'] = after
+            return before, after
 
         hunt = self.hunt()
         if hunt is None:
-            return 0
+            return 0, 0
         legacy = await self.config.member(member).all()
         async with hunt.config.member(member).score() as score:
             state = self.combat_state(score, legacy)
             cap = 5 if item == 'cocoa' else 1
-            amount = int(state[item] < cap)
-            state[item] += amount
-        return amount
+            before = state[item]
+            after = before + int(before < cap)
+            state[item] = after
+        return before, after
 
     async def bonus_for_present(self, member):
         """Call once after a successful HolidayHunt gift award."""
@@ -157,7 +167,8 @@ class SnowballFight(commands.Cog):
             if settings['require_join'] and not await self.config.member(member).joined():
                 return 0
             if random.randrange(100) < settings['bonus']:
-                return await self.award(member, 'snowball')
+                before, after = await self.award(member, 'snowball')
+                return after - before
         return 0
 
     def artwork_path(self, guild, *, shield=False):
