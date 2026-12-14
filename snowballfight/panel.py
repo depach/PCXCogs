@@ -97,6 +97,11 @@ class SnowballFightPanel(discord.ui.View):
         settings = await self.cog.config.guild(interaction.guild).all()
         await interaction.response.send_modal(SnowballInterval(self, settings))
 
+    @discord.ui.button(label='Inventory Limit', style=discord.ButtonStyle.secondary, row=2)
+    async def inventory_limit(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        limit = await self.cog.config.guild(interaction.guild).inventory_limit()
+        await interaction.response.send_modal(SnowballInventoryLimit(self, limit))
+
     @discord.ui.button(label='Refresh', style=discord.ButtonStyle.secondary, row=2)
     async def reload_settings(self, interaction: discord.Interaction, _button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -164,6 +169,27 @@ class SnowballInterval(discord.ui.Modal, title='Snowball drop interval'):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         feedback = await self.panel.cog.set_interval(interaction.guild, minimum, maximum)
+        await self.panel.refresh(interaction, feedback)
+
+
+class SnowballInventoryLimit(discord.ui.Modal, title='SnowballFight inventory limit'):
+    def __init__(self, panel, limit):
+        super().__init__(timeout=300)
+        self.panel = panel
+        self.limit = discord.ui.TextInput(label='Maximum per item type', default=str(limit))
+        self.add_item(self.limit)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await self.panel.interaction_check(interaction)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            limit = int(self.limit.value)
+        except ValueError:
+            await interaction.response.send_message('Enter a whole number for the inventory limit.', ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        feedback = await self.panel.cog.set_inventory_limit(interaction.guild, limit)
         await self.panel.refresh(interaction, feedback)
 
 

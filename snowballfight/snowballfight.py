@@ -23,7 +23,6 @@ DROP_LIFETIME = 180
 CLAIMED_LIFETIME = 60
 DROP_CLEANUP_RETRY = 300
 TEST_IMMUNITY_SECONDS = 120
-ITEM_LIMIT = 50
 ITEMS = [('snowball', 65), ('stash', 15), ('cocoa', 10), ('shield', 10)]
 TITLES = {'snowball':'❄️ Snowball!', 'stash':'☃️ Snowball stash!', 'cocoa':"☕ Baby, It's Cold Outside!", 'shield':"🛡️ Who's Your Snow Daddy?"}
 
@@ -96,6 +95,7 @@ class SnowballFight(commands.Cog):
         self.artwork_dir = cog_data_path(self)
         self.config = Config.get_conf(self, identifier=763920184652, force_registration=True)
         self.config.register_guild(enabled=False, channels=[], minimum=300, maximum=900, audit=0, damage=15, critical=30, recovery=25, cooldown=300, immunity=900, shield_immunity_minutes=720, bonus=20, require_join=False, test_mode_since=0)
+        self.config.register_guild(inventory_limit=100)
         self.config.register_member(joined=False, snowballs=0, cocoa=0, shield=0, lost=0, last_throw=0, protected_until=0)
         self.config.register_global(pending_drops={})
         self.locks = {}
@@ -143,11 +143,12 @@ class SnowballFight(commands.Cog):
 
     async def award(self, member, item):
         """Award an item and return the inventory count before and after."""
+        limit = await self.config.guild(member.guild).inventory_limit()
         if item in ('snowball', 'stash'):
             count = 1 if item == 'snowball' else 3
             async with self.config.member(member).all() as data:
                 before = data['snowballs']
-                after = before + min(count, max(0, ITEM_LIMIT - before))
+                after = before + min(count, max(0, limit - before))
                 data['snowballs'] = after
             return before, after
 
@@ -158,7 +159,7 @@ class SnowballFight(commands.Cog):
         async with hunt.config.member(member).score() as score:
             state = self.combat_state(score, legacy)
             before = state[item]
-            after = before + int(before < ITEM_LIMIT)
+            after = before + int(before < limit)
             state[item] = after
         return before, after
 
@@ -573,6 +574,7 @@ class SnowballFight(commands.Cog):
             f'The drop interval is **{settings["minimum"]}–{settings["maximum"]} seconds**.\n'
             f'**Audit channel** {audit}\n'
             f'**Participation** {participation}\n'
+            f'**Inventory limit** {settings["inventory_limit"]} per item\n'
             f'**Snow Daddy immunity** {settings["shield_immunity_minutes"]} minutes\n'
             f'**Test mode** {test_mode}\n\n'
             f'**Drop and combat channels**\n{channel_list}'
@@ -686,6 +688,19 @@ class SnowballFight(commands.Cog):
     async def require_join(self, ctx, required: bool):
         """Set whether players must join before participating."""
         await ctx.send(await self.set_join_required(ctx.guild, required))
+
+    async def set_inventory_limit(self, guild, limit):
+        if limit < 1:
+            return 'Enter an inventory limit of at least 1.'
+        async with self.lock(guild.id):
+            await self.config.guild(guild).inventory_limit.set(limit)
+        return f'Inventory limit set to {limit} per item.'
+
+    @snow.command(name='inventorylimit', with_app_command=False)
+    @commands.admin_or_permissions(administrator=True)
+    async def inventory_limit(self, ctx, limit: int):
+        """Set the maximum held per item type."""
+        await ctx.send(await self.set_inventory_limit(ctx.guild, limit))
 
     async def set_shield_immunity(self, guild, minutes):
         if minutes < 0:
