@@ -574,7 +574,7 @@ class HolidayHunt(commands.Cog):
                 log_message = channel.get_partial_message(entry['message_id'])
                 try:
                     await log_message.edit(
-                        content=f'{entry["content"]} · **Expired (deleted)**',
+                        content=f'🎁 {entry["content"]} · **Expired (deleted)**',
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                 except discord.NotFound:
@@ -703,7 +703,7 @@ class HolidayHunt(commands.Cog):
             if channel_id:
                 channel = self.bot.get_partial_messageable(channel_id)
                 return await channel.send(
-                    content, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True,
+                    f'🎁 {content}', allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True,
                 )
         except Exception:
             log.warning('Could not send a HolidayHunt log in guild %s.', guild_id, exc_info=True)

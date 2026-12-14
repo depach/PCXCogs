@@ -245,7 +245,7 @@ class HolidayCards(commands.Cog):
             channel = self.bot.get_partial_messageable(channel_id)
             event = f'**Test card sent** by {actor.mention}' if actor else '**Holiday card broadcast**'
             await channel.send(
-                f'{event} in <#{message.channel.id}> · {CARDS[name][0]} · [View card]({message.jump_url})',
+                f'💌 {event} in <#{message.channel.id}> · {CARDS[name][0]} · [View card]({message.jump_url})',
                 allowed_mentions=discord.AllowedMentions.none(),
                 suppress_embeds=True,
             )
