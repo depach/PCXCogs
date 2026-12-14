@@ -175,8 +175,8 @@ class SnowballFight(commands.Cog):
                 return after - before
         return 0
 
-    def artwork_path(self, guild, *, shield=False):
-        filename = 'snowball-shield-artwork' if shield else 'snowball-artwork'
+    def artwork_path(self, guild, *, kind=None):
+        filename = f'snowball-{kind}-artwork' if kind else 'snowball-artwork'
         return self.artwork_dir / f'{filename}-{guild.id}.image'
 
     @staticmethod
@@ -195,14 +195,14 @@ class SnowballFight(commands.Cog):
                         return archive.read(image)
             return b''
 
-    async def send_art(self, ctx, title, description, *, shield=False):
+    async def send_art(self, ctx, title, description, *, kind=None):
         embed = discord.Embed(title=title, description=description, color=SNOW_EMBED_COLOR)
         guild = ctx.guild
         attachment = {}
         if ctx.channel.permissions_for(guild.me).attach_files:
             paths = [self.artwork_path(guild)]
-            if shield:
-                paths.insert(0, self.artwork_path(guild, shield=True))
+            if kind:
+                paths.insert(0, self.artwork_path(guild, kind=kind))
             for path in paths:
                 try:
                     data = self.read_artwork(path)
@@ -512,7 +512,7 @@ class SnowballFight(commands.Cog):
         if loss:
             audit_message += f' · {points_before} → {points_after} points'
         await self.audit(ctx.guild, audit_message)
-        await self.send_art(ctx, title, desc, shield=shield_blocked)
+        await self.send_art(ctx, title, desc, kind='shield' if shield_blocked else None)
 
     @snow.command(name='cocoa')
     async def cocoa(self, ctx: commands.Context):
@@ -543,7 +543,7 @@ class SnowballFight(commands.Cog):
         await self.audit(
             ctx.guild, f'{ctx.author.mention} restored {amount} points with cocoa · {points_before} → {points_after} points',
         )
-        await self.send_art(ctx, '☕ Warm and toasty!', f'Restored **{amount} points**.')
+        await self.send_art(ctx, '☕ Warm and toasty!', f'Restored **{amount} points**.', kind='cocoa')
 
     async def audit(self, guild, text):
         try:
@@ -766,14 +766,25 @@ class SnowballFight(commands.Cog):
     @commands.admin_or_permissions(administrator=True)
     async def shield_artwork(self, ctx, action: str = ''):
         """Attach images for Snow Daddy shield blocks, or use clear."""
-        await self.configure_artwork(ctx, action, shield=True)
+        await self.configure_artwork(ctx, action, kind='shield')
 
-    async def configure_artwork(self, ctx, action, *, shield=False):
-        path = self.artwork_path(ctx.guild, shield=shield)
+    @snow.command(name='cocoaartwork', with_app_command=False)
+    @commands.guild_only()
+    @commands.admin_or_permissions(administrator=True)
+    async def cocoa_artwork(self, ctx, action: str = ''):
+        """Attach images for cocoa recovery, or use clear."""
+        await self.configure_artwork(ctx, action, kind='cocoa')
+
+    async def configure_artwork(self, ctx, action, *, kind=None):
+        path = self.artwork_path(ctx.guild, kind=kind)
         attachments = ctx.message.attachments
-        command_name = 'shieldartwork' if shield else 'artwork'
+        command_name = f'{kind}artwork' if kind else 'artwork'
         command = f'{ctx.clean_prefix}snow {command_name}'
-        title = 'Snow Daddy shield artwork' if shield else 'SnowballFight artwork'
+        title = {
+            None: 'SnowballFight artwork',
+            'shield': 'Snow Daddy shield artwork',
+            'cocoa': 'Cocoa recovery artwork',
+        }[kind]
         if action.casefold() == 'clear' and not attachments:
             try:
                 path.unlink(missing_ok=True)

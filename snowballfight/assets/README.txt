@@ -4,3 +4,6 @@ Use snow artwork clear to remove the set. The bot needs Attach Files to display 
 
 Attach images to snow shieldartwork to set separate Snow Daddy block artwork.
 Use snow shieldartwork clear to return shield blocks to the regular artwork set.
+
+Attach images to snow cocoaartwork to set separate cocoa recovery artwork.
+Use snow cocoaartwork clear to return cocoa recovery to the regular artwork set.
