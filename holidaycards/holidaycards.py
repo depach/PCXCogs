@@ -48,8 +48,8 @@ class HolidayCards(commands.Cog):
         embed = discord.Embed(title=title, description=body, color=0xB22222)
         embed.set_image(url='attachment://' + filename)
         embed.set_footer(text='With Love, The Gayborhood Staff')
-        with discord.File(ASSETS / filename, filename=filename) as attachment:
-            await channel.send(embed=embed, file=attachment, delete_after=lifespan, allowed_mentions=discord.AllowedMentions.none())
+        attachment = discord.File(ASSETS / filename, filename=filename)
+        await channel.send(embed=embed, file=attachment, delete_after=lifespan, allowed_mentions=discord.AllowedMentions.none())
 
     async def loop(self):
         await self.bot.wait_until_red_ready()
@@ -60,6 +60,8 @@ class HolidayCards(commands.Cog):
                         c = self.config.guild(guild)
                         s = await c.all()
                         if not s['enabled'] or time.time() < s['next_drop']:
+                            continue
+                        if await self.bot.cog_disabled_in_guild(self, guild):
                             continue
                         await self.schedule(guild)
                         channels = [guild.get_channel(i) for i in s['channels']]
