@@ -1,4 +1,5 @@
 import asyncio
+import csv
 import io
 import logging
 import random
@@ -18,7 +19,8 @@ log = logging.getLogger(__name__)
 
 ARTWORK_LIMIT = 512 * 1024
 SNOW_EMBED_COLOR = 0x91C9EF
-DROP_LIFETIME = 60
+DROP_LIFETIME = 180
+CLAIMED_LIFETIME = 60
 DROP_CLEANUP_RETRY = 300
 TEST_IMMUNITY_SECONDS = 120
 ITEMS = [('snowball', 65), ('stash', 15), ('cocoa', 10), ('shield', 10)]
@@ -42,6 +44,7 @@ class Drop(discord.ui.View):
         super().__init__(timeout=DROP_LIFETIME)
         self.cog, self.item = cog, item
         self.claimed = False
+        self.claim_finished = asyncio.Event()
         self.collect.label = 'Protect Me, Daddy!' if item == 'shield' else 'Collect'
 
     @discord.ui.button(label='Collect', style=discord.ButtonStyle.primary)
@@ -53,12 +56,24 @@ class Drop(discord.ui.View):
                 return await interaction.followup.send('This drop is unavailable.', ephemeral=True)
             if settings['require_join'] and not await self.cog.config.member(interaction.user).joined():
                 return await interaction.followup.send('Join the snowball fight first using the snow join command.', ephemeral=True)
-            amount = await self.cog.award(interaction.user, self.item)
+            before, after = await self.cog.award(interaction.user, self.item)
+            amount = after - before
             if not amount:
                 return await interaction.followup.send('Your inventory is full for this item.', ephemeral=True)
             self.claimed = True
             self.stop()
             button.disabled = True
+        item_name = (
+            'snowballs' if self.item in ('snowball', 'stash')
+            else 'Snow Daddy shields' if self.item == 'shield'
+            else 'cocoa'
+        )
+        await self.cog.audit(
+            interaction.guild,
+            f'**Collectible claimed** in <#{interaction.channel_id}> by {interaction.user.mention}. '
+            f'{TITLES[self.item]} · **+{amount} {item_name}** · **{before} → {after}** · '
+            f'Message `{interaction.message.id}`',
+        )
         try:
             await interaction.message.edit(
                 content=f'{interaction.user.mention} collected {TITLES[self.item]}',
@@ -68,6 +83,8 @@ class Drop(discord.ui.View):
             pass
         except discord.HTTPException:
             log.warning('Could not update claimed snowball drop %s.', interaction.message.id, exc_info=True)
+        finally:
+            self.claim_finished.set()
         await interaction.followup.send('Added to your inventory!', ephemeral=True)
 
 
@@ -124,23 +141,26 @@ class SnowballFight(commands.Cog):
         return expiry
 
     async def award(self, member, item):
+        """Award an item and return the inventory count before and after."""
         if item in ('snowball', 'stash'):
             count = 1 if item == 'snowball' else 3
             async with self.config.member(member).all() as data:
-                amount = min(count, max(0, 10 - data['snowballs']))
-                data['snowballs'] += amount
-            return amount
+                before = data['snowballs']
+                after = before + min(count, max(0, 10 - before))
+                data['snowballs'] = after
+            return before, after
 
         hunt = self.hunt()
         if hunt is None:
-            return 0
+            return 0, 0
         legacy = await self.config.member(member).all()
         async with hunt.config.member(member).score() as score:
             state = self.combat_state(score, legacy)
             cap = 5 if item == 'cocoa' else 1
-            amount = int(state[item] < cap)
-            state[item] += amount
-        return amount
+            before = state[item]
+            after = before + int(before < cap)
+            state[item] = after
+        return before, after
 
     async def bonus_for_present(self, member):
         """Call once after a successful HolidayHunt gift award."""
@@ -151,7 +171,8 @@ class SnowballFight(commands.Cog):
             if settings['require_join'] and not await self.config.member(member).joined():
                 return 0
             if random.randrange(100) < settings['bonus']:
-                return await self.award(member, 'snowball')
+                before, after = await self.award(member, 'snowball')
+                return after - before
         return 0
 
     def artwork_path(self, guild, *, shield=False):
@@ -238,8 +259,23 @@ class SnowballFight(commands.Cog):
 
     async def cleanup_drop(self, message, expires_at, *, view=None, record_task=None):
         try:
-            await asyncio.sleep(max(0, expires_at - time.time()))
-            if view is not None:
+            if view is None:
+                await asyncio.sleep(max(0, expires_at - time.time()))
+            else:
+                remaining = max(0, expires_at - time.time())
+                try:
+                    await asyncio.wait_for(view.claim_finished.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    pass
+                else:
+                    expires_at = message.created_at.timestamp() + CLAIMED_LIFETIME
+                    if record_task is not None:
+                        await asyncio.shield(record_task)
+                    async with self.config.pending_drops() as pending:
+                        record = pending.get(str(message.id))
+                        if record is not None:
+                            record['expires_at'] = expires_at
+                    await asyncio.sleep(max(0, expires_at - time.time()))
                 async with self.lock(message.guild.id):
                     view.stop()
                     self.views.discard(view)
@@ -370,6 +406,37 @@ class SnowballFight(commands.Cog):
             state = self.combat_state(score, data)
         await ctx.send(f"❄️ Snowballs: {data['snowballs']} | ☕ Cocoa: {state['cocoa']} | 🛡️ Snow Daddy: {state['shield']} | Recoverable points: {state['lost']}")
 
+    @snow.command(name='exportinventory', aliases=['export'], with_app_command=False)
+    @commands.guild_only()
+    @commands.admin_or_permissions(administrator=True)
+    async def export_inventory(self, ctx):
+        """Download this server's SnowballFight inventories as a CSV."""
+        hunt = self.hunt()
+        if hunt is None:
+            return await ctx.send('Load HolidayHunt to export SnowballFight inventories.')
+
+        async with self.lock(ctx.guild.id):
+            inventories = await self.config.all_members(ctx.guild)
+            scores = await hunt.config.all_members(ctx.guild)
+
+        combat_states = {
+            user_id: member['score']['snowballfight']
+            for user_id, member in scores.items() if 'snowballfight' in member['score']
+        }
+        output = io.StringIO(newline='')
+        writer = csv.writer(output)
+        writer.writerow(('user_id', 'snowballs', 'cocoa', 'snow_daddy_shields', 'recoverable_points'))
+        for user_id in sorted(inventories.keys() | combat_states.keys()):
+            inventory = inventories.get(user_id, {})
+            state = combat_states.get(user_id, inventory)
+            writer.writerow((
+                user_id, inventory.get('snowballs', 0), state.get('cocoa', 0),
+                state.get('shield', 0), state.get('lost', 0),
+            ))
+        await ctx.send(file=discord.File(
+            io.BytesIO(output.getvalue().encode('utf-8')), filename='snowballfight-inventory.csv',
+        ))
+
     @snow.command(name='throw')
     async def throw(self, ctx: commands.Context, target: discord.Member):
         """Throw a snowball at another player."""
@@ -441,7 +508,7 @@ class SnowballFight(commands.Cog):
                         data['last_throw'] = a['last_throw']
                     raise
         desc = f'{ctx.author.mention} threw a snowball at {target.mention}. **{loss} points lost.**'
-        audit_message = f'{ctx.author.id} -> {target.id}: {title}; loss={loss}'
+        audit_message = f'{ctx.author.mention} → {target.mention} · {title} · {loss} points lost'
         if loss:
             audit_message += f' · {points_before} → {points_after} points'
         await self.audit(ctx.guild, audit_message)
@@ -474,7 +541,7 @@ class SnowballFight(commands.Cog):
             if not amount:
                 return await ctx.send('You need an active event, cocoa and previously lost points.')
         await self.audit(
-            ctx.guild, f'{ctx.author.id}: cocoa restored {amount} · {points_before} → {points_after} points',
+            ctx.guild, f'{ctx.author.mention} restored {amount} points with cocoa · {points_before} → {points_after} points',
         )
         await self.send_art(ctx, '☕ Warm and toasty!', f'Restored **{amount} points**.')
 

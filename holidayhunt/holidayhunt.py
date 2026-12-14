@@ -1,4 +1,5 @@
 import asyncio
+import csv
 import io
 import logging
 import random
@@ -25,7 +26,8 @@ GIFT_NAME_LIMIT = 50
 GIFT_EMOJI_LIMIT = 64
 GIFT_SENDER_LIMIT = 50
 GIFT_MESSAGE_LIMIT = 1000
-GIFT_LIFETIME = 60
+GIFT_LIFETIME = 180
+CLAIMED_LIFETIME = 60
 THUMBNAIL_LIMIT = 512 * 1024
 GIFT_THUMBNAIL_NAME = 'gift-thumbnail'
 GIFT_CLEANUP_RETRY = 300
@@ -309,6 +311,7 @@ class Gift(discord.ui.View):
         if not isinstance(emoji, str):
             self.claim.emoji = emoji
         self.claimed = False
+        self.claim_finished = asyncio.Event()
         self.thumbnail = None
         self.expired = False
         self.claim_lock = asyncio.Lock()
@@ -322,7 +325,11 @@ class Gift(discord.ui.View):
             )
             return
         async with self.claim_lock:
-            award = await self.award(interaction, button)
+            try:
+                award = await self.award(interaction, button)
+            finally:
+                if self.claimed:
+                    self.claim_finished.set()
         if award:
             rarity, points, points_before, points_after = award
             await self.cog.send_gift_log(
@@ -528,8 +535,23 @@ class HolidayHunt(commands.Cog):
 
     async def cleanup_gift(self, message, expires_at, *, view, record_task):
         try:
-            await asyncio.sleep(max(0, expires_at - time.time()))
-            if view is not None:
+            if view is None:
+                await asyncio.sleep(max(0, expires_at - time.time()))
+            else:
+                remaining = max(0, expires_at - time.time())
+                try:
+                    await asyncio.wait_for(view.claim_finished.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    pass
+                else:
+                    expires_at = message.created_at.timestamp() + CLAIMED_LIFETIME
+                    if record_task is not None:
+                        await asyncio.shield(record_task)
+                    async with self.config.pending_gifts() as pending:
+                        record = pending.get(str(message.id))
+                        if record is not None:
+                            record['expires_at'] = expires_at
+                    await asyncio.sleep(max(0, expires_at - time.time()))
                 await view.close_for_expiry()
             while True:
                 try:
@@ -976,6 +998,22 @@ class HolidayHunt(commands.Cog):
         await ctx.defer()
         score = await self.config.member(ctx.author).score()
         await ctx.send(f"🎁 {ctx.author.mention}: **{score['points']} points**, {score['gifts']} presents.")
+
+    @holiday.command(name='exportpoints', aliases=['export'], with_app_command=False)
+    @commands.guild_only()
+    @commands.admin_or_permissions(administrator=True)
+    async def export_points(self, ctx):
+        """Download this server's HolidayHunt scores as a CSV."""
+        members = await self.config.all_members(ctx.guild)
+        output = io.StringIO(newline='')
+        writer = csv.writer(output)
+        writer.writerow(('user_id', 'points', 'presents'))
+        for user_id, member in sorted(members.items()):
+            score = member['score']
+            writer.writerow((user_id, score['points'], score['gifts']))
+        await ctx.send(file=discord.File(
+            io.BytesIO(output.getvalue().encode('utf-8')), filename='holidayhunt-points.csv',
+        ))
 
     @holiday.command(name='leaderboard', with_app_command=False)
     async def leaderboard(self, ctx):
