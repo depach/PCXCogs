@@ -300,7 +300,7 @@ class SnowballFight(commands.Cog):
                 log_message = channel.get_partial_message(entry['message_id'])
                 try:
                     await log_message.edit(
-                        content=f'{entry["content"]} · **Expired (deleted)**',
+                        content=f'🧊 {entry["content"]} · **Expired (deleted)**',
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                 except discord.NotFound:
@@ -550,7 +550,7 @@ class SnowballFight(commands.Cog):
             channel = guild.get_channel(await self.config.guild(guild).audit())
             if channel:
                 return await channel.send(
-                    text, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True,
+                    f'🧊 {text}', allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True,
                 )
         except Exception:
             log.warning('Could not send a SnowballFight audit log in guild %s.', guild.id, exc_info=True)
