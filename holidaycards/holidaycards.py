@@ -214,7 +214,16 @@ class HolidayCards(commands.Cog):
         s = await c.all()
         await c.next_drop.set(time.time() + random.randint(s['minimum'], s['maximum']) * 60)
 
-    async def send_card(self, channel, name, lifespan, *, actor=None):
+    @staticmethod
+    def can_send_card(channel, member):
+        permissions = channel.permissions_for(member)
+        return (
+            permissions.view_channel and permissions.send_messages
+            and permissions.embed_links and permissions.attach_files
+        )
+
+    async def send_card(self, channel, name, lifespan, *, actor=None, is_test=False):
+        name = name or random.choice(list(CARDS))
         title, body = CARDS[name]
         filename = name + '.jpeg'
         embed = discord.Embed(title=title, description=body, color=0xB22222)
@@ -229,7 +238,7 @@ class HolidayCards(commands.Cog):
             'expires_at': message.created_at.timestamp() + lifespan,
         }
         try:
-            entry = await self.log_card(message, name, actor=actor)
+            entry = await self.log_card(message, name, actor=actor, is_test=is_test)
             if entry is not None:
                 record['log_entry'] = entry
         finally:
@@ -250,14 +259,17 @@ class HolidayCards(commands.Cog):
             return f'HolidayCards logs will go to <#{channel_id}>.'
         return 'HolidayCards logging is off.'
 
-    async def log_card(self, message, name, *, actor=None):
+    async def log_card(self, message, name, *, actor=None, is_test=False):
         guild = message.guild
         try:
             channel_id = await self.config.guild(guild).log_channel()
             if not channel_id:
                 return
             channel = self.bot.get_partial_messageable(channel_id)
-            event = f'**Test card sent** by {actor.mention}' if actor else '**Holiday card broadcast**'
+            event = '**Holiday card broadcast**'
+            if actor is not None:
+                action = 'Test card sent' if is_test else 'Manual card drop'
+                event = f'**{action}** by {actor.mention}'
             content = f'💌 {event} in <#{message.channel.id}> · {CARDS[name][0]}'
             entry = await channel.send(
                 f'{content} · [View card]({message.jump_url})',
@@ -319,7 +331,10 @@ class HolidayCards(commands.Cog):
                         channels = [guild.get_channel(i) for i in s['channels']]
                         if guild.me is None:
                             continue
-                        channels = [ch for ch in channels if isinstance(ch, discord.TextChannel) and all(getattr(ch.permissions_for(guild.me), p) for p in ('view_channel', 'send_messages', 'embed_links', 'attach_files'))]
+                        channels = [
+                            channel for channel in channels
+                            if isinstance(channel, discord.TextChannel) and self.can_send_card(channel, guild.me)
+                        ]
                         if not channels:
                             continue
                         remaining = [n for n in s['remaining'] if n in CARDS]
@@ -425,9 +440,8 @@ class HolidayCards(commands.Cog):
         await ctx.send(await self.set_broadcasts(ctx.guild, enabled=False))
 
     async def send_test_card(self, channel, name=None, *, actor):
-        name = name or random.choice(list(CARDS))
         lifespan = await self.config.guild(channel.guild).lifespan()
-        await self.send_card(channel, name, lifespan, actor=actor)
+        await self.send_card(channel, name, lifespan, actor=actor, is_test=True)
 
     @holidaycards.command()
     async def test(self, ctx, moderator: str = ''):
@@ -435,6 +449,19 @@ class HolidayCards(commands.Cog):
         if name and name not in CARDS:
             return await ctx.send('Choose: ' + ', '.join(CARDS))
         await self.send_test_card(ctx.channel, name, actor=ctx.author)
+
+    @holidaycards.command()
+    @commands.admin_or_permissions(administrator=True)
+    async def drop(self, ctx, channel: discord.TextChannel, moderator: str = ''):
+        """Drop a moderator's holiday card, or a random card, in a text channel."""
+        name = moderator.lower()
+        if name and name not in CARDS:
+            return await ctx.send('Choose: ' + ', '.join(CARDS))
+        if not self.can_send_card(channel, ctx.me):
+            return await ctx.send(f'I need permission to view {channel.mention} and send embeds and attachments there.')
+
+        lifespan = await self.config.guild(ctx.guild).lifespan()
+        await self.send_card(channel, name, lifespan, actor=ctx.author)
 
     @holidaycards.command()
     async def logchannel(self, ctx, channel: discord.TextChannel):
