@@ -194,6 +194,7 @@ class HolidayCards(commands.Cog):
         self.bot = bot
         self.config = Config.get_conf(self, identifier=7284916033, force_registration=True)
         self.config.register_guild(enabled=False, channels=[], minimum=60, maximum=120, lifespan=600, next_drop=0, remaining=[], last='', log_channel=0)
+        self.config.register_global(pending_cards={})
         self.lock = asyncio.Lock()
         self.task = None
         self.panels = set()
@@ -213,14 +214,27 @@ class HolidayCards(commands.Cog):
         s = await c.all()
         await c.next_drop.set(time.time() + random.randint(s['minimum'], s['maximum']) * 60)
 
-    async def send_card(self, channel, name, lifespan):
+    async def send_card(self, channel, name, lifespan, *, actor=None):
         title, body = CARDS[name]
         filename = name + '.jpeg'
         embed = discord.Embed(title=title, description=body, color=0xB22222)
         embed.set_image(url='attachment://' + filename)
         embed.set_footer(text='With Love, The Gayborhood Staff')
         attachment = discord.File(ASSETS / filename, filename=filename)
-        return await channel.send(embed=embed, file=attachment, delete_after=lifespan, allowed_mentions=discord.AllowedMentions.none())
+        message = await channel.send(
+            embed=embed, file=attachment, allowed_mentions=discord.AllowedMentions.none(),
+        )
+        record = {
+            'channel_id': channel.id,
+            'expires_at': message.created_at.timestamp() + lifespan,
+        }
+        try:
+            entry = await self.log_card(message, name, actor=actor)
+            if entry is not None:
+                record['log_entry'] = entry
+        finally:
+            async with self.config.pending_cards() as pending:
+                pending[str(message.id)] = record
 
     async def configure_log_channel(self, guild, channel_id):
         if channel_id:
@@ -244,17 +258,54 @@ class HolidayCards(commands.Cog):
                 return
             channel = self.bot.get_partial_messageable(channel_id)
             event = f'**Test card sent** by {actor.mention}' if actor else '**Holiday card broadcast**'
-            await channel.send(
-                f'💌 {event} in <#{message.channel.id}> · {CARDS[name][0]} · [View card]({message.jump_url})',
+            content = f'💌 {event} in <#{message.channel.id}> · {CARDS[name][0]}'
+            entry = await channel.send(
+                f'{content} · [View card]({message.jump_url})',
                 allowed_mentions=discord.AllowedMentions.none(),
                 suppress_embeds=True,
             )
+            return {'channel_id': channel_id, 'message_id': entry.id, 'content': content}
         except Exception:
             log.warning('Could not send a HolidayCards log in guild %s.', guild.id, exc_info=True)
+
+    async def cleanup_expired_cards(self):
+        now = time.time()
+        pending = await self.config.pending_cards()
+        for message_id, record in pending.items():
+            if now < record['expires_at']:
+                continue
+            try:
+                channel = self.bot.get_partial_messageable(record['channel_id'])
+                try:
+                    await channel.get_partial_message(int(message_id)).delete()
+                except discord.NotFound:
+                    pass
+
+                entry = record.get('log_entry')
+                if entry is not None:
+                    log_channel = self.bot.get_partial_messageable(entry['channel_id'])
+                    try:
+                        await log_channel.get_partial_message(entry['message_id']).edit(
+                            content=f'{entry["content"]} · **Expired (deleted)**',
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        )
+                    except discord.NotFound:
+                        pass
+                    except discord.Forbidden:
+                        log.warning('Could not edit the expiration log for HolidayCards message %s.', message_id)
+
+                async with self.config.pending_cards() as pending_cards:
+                    pending_cards.pop(message_id, None)
+            except (discord.HTTPException, OSError):
+                log.warning('Could not finish expiration for HolidayCards message %s. Will retry.', message_id, exc_info=True)
 
     async def loop(self):
         await self.bot.wait_until_red_ready()
         while True:
+            try:
+                await self.cleanup_expired_cards()
+            except Exception:
+                log.exception('Could not process expired HolidayCards messages.')
             for guild in self.bot.guilds:
                 try:
                     async with self.lock:
@@ -276,11 +327,10 @@ class HolidayCards(commands.Cog):
                             remaining = list(CARDS)
                         choices = [n for n in remaining if n != s['last']] or remaining
                         name = random.choice(choices)
-                        message = await self.send_card(random.choice(channels), name, s['lifespan'])
+                        await self.send_card(random.choice(channels), name, s['lifespan'])
                         remaining.remove(name)
                         await c.remaining.set(remaining)
                         await c.last.set(name)
-                    await self.log_card(message, name)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -376,8 +426,8 @@ class HolidayCards(commands.Cog):
 
     async def send_test_card(self, channel, name=None, *, actor):
         name = name or random.choice(list(CARDS))
-        message = await self.send_card(channel, name, await self.config.guild(channel.guild).lifespan())
-        await self.log_card(message, name, actor=actor)
+        lifespan = await self.config.guild(channel.guild).lifespan()
+        await self.send_card(channel, name, lifespan, actor=actor)
 
     @holidaycards.command()
     async def test(self, ctx, moderator: str = ''):
