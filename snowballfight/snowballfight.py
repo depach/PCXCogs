@@ -23,6 +23,7 @@ DROP_LIFETIME = 180
 CLAIMED_LIFETIME = 60
 DROP_CLEANUP_RETRY = 300
 TEST_IMMUNITY_SECONDS = 120
+ITEM_LIMIT = 50
 ITEMS = [('snowball', 65), ('stash', 15), ('cocoa', 10), ('shield', 10)]
 TITLES = {'snowball':'❄️ Snowball!', 'stash':'☃️ Snowball stash!', 'cocoa':"☕ Baby, It's Cold Outside!", 'shield':"🛡️ Who's Your Snow Daddy?"}
 
@@ -146,7 +147,7 @@ class SnowballFight(commands.Cog):
             count = 1 if item == 'snowball' else 3
             async with self.config.member(member).all() as data:
                 before = data['snowballs']
-                after = before + min(count, max(0, 10 - before))
+                after = before + min(count, max(0, ITEM_LIMIT - before))
                 data['snowballs'] = after
             return before, after
 
@@ -156,9 +157,8 @@ class SnowballFight(commands.Cog):
         legacy = await self.config.member(member).all()
         async with hunt.config.member(member).score() as score:
             state = self.combat_state(score, legacy)
-            cap = 5 if item == 'cocoa' else 1
             before = state[item]
-            after = before + int(before < cap)
+            after = before + int(before < ITEM_LIMIT)
             state[item] = after
         return before, after
 
@@ -487,7 +487,7 @@ class SnowballFight(commands.Cog):
                         state = self.combat_state(score, t)
                         if state['shield']:
                             shield_blocked = True
-                            state['shield'] = 0
+                            state['shield'] -= 1
                             immunity = s['shield_immunity_minutes'] * 60
                             title = '🛡️ Not on Daddy’s watch!'
                         else:
