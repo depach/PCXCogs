@@ -19,7 +19,8 @@ log = logging.getLogger(__name__)
 
 ARTWORK_LIMIT = 512 * 1024
 SNOW_EMBED_COLOR = 0x91C9EF
-DROP_LIFETIME = 60
+DROP_LIFETIME = 180
+CLAIMED_LIFETIME = 60
 DROP_CLEANUP_RETRY = 300
 TEST_IMMUNITY_SECONDS = 120
 ITEMS = [('snowball', 65), ('stash', 15), ('cocoa', 10), ('shield', 10)]
@@ -43,6 +44,7 @@ class Drop(discord.ui.View):
         super().__init__(timeout=DROP_LIFETIME)
         self.cog, self.item = cog, item
         self.claimed = False
+        self.claim_finished = asyncio.Event()
         self.collect.label = 'Protect Me, Daddy!' if item == 'shield' else 'Collect'
 
     @discord.ui.button(label='Collect', style=discord.ButtonStyle.primary)
@@ -81,6 +83,8 @@ class Drop(discord.ui.View):
             pass
         except discord.HTTPException:
             log.warning('Could not update claimed snowball drop %s.', interaction.message.id, exc_info=True)
+        finally:
+            self.claim_finished.set()
         await interaction.followup.send('Added to your inventory!', ephemeral=True)
 
 
@@ -255,8 +259,23 @@ class SnowballFight(commands.Cog):
 
     async def cleanup_drop(self, message, expires_at, *, view=None, record_task=None):
         try:
-            await asyncio.sleep(max(0, expires_at - time.time()))
-            if view is not None:
+            if view is None:
+                await asyncio.sleep(max(0, expires_at - time.time()))
+            else:
+                remaining = max(0, expires_at - time.time())
+                try:
+                    await asyncio.wait_for(view.claim_finished.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    pass
+                else:
+                    expires_at = message.created_at.timestamp() + CLAIMED_LIFETIME
+                    if record_task is not None:
+                        await asyncio.shield(record_task)
+                    async with self.config.pending_drops() as pending:
+                        record = pending.get(str(message.id))
+                        if record is not None:
+                            record['expires_at'] = expires_at
+                    await asyncio.sleep(max(0, expires_at - time.time()))
                 async with self.lock(message.guild.id):
                     view.stop()
                     self.views.discard(view)
