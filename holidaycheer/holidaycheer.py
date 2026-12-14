@@ -502,6 +502,18 @@ class HolidayCheer(commands.Cog):
         """Immediately send a sample broadcast."""
         await self.send_test_reminder(ctx.channel)
 
+    @holidaycheer.command(name="drop")
+    @commands.admin_or_permissions(administrator=True)
+    async def drop(self, ctx, channel: discord.TextChannel):
+        """Immediately drop a Sleigh Mail reminder in the specified text channel."""
+        if not self.broadcast_channels(ctx.guild, [channel.id]):
+            await ctx.send(
+                f"I need permission to view {channel.mention}, send messages, and embed links there."
+            )
+            return
+        async with self.lock:
+            await self.send_reminder(channel)
+
     @holidaycheer.command(name="status")
     async def status(self, ctx):
         """Display current broadcast settings."""
