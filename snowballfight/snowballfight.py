@@ -489,7 +489,7 @@ class SnowballFight(commands.Cog):
                         data['last_throw'] = a['last_throw']
                     raise
         desc = f'{ctx.author.mention} threw a snowball at {target.mention}. **{loss} points lost.**'
-        audit_message = f'{ctx.author.id} -> {target.id}: {title}; loss={loss}'
+        audit_message = f'{ctx.author.mention} → {target.mention} · {title} · {loss} points lost'
         if loss:
             audit_message += f' · {points_before} → {points_after} points'
         await self.audit(ctx.guild, audit_message)
@@ -522,7 +522,7 @@ class SnowballFight(commands.Cog):
             if not amount:
                 return await ctx.send('You need an active event, cocoa and previously lost points.')
         await self.audit(
-            ctx.guild, f'{ctx.author.id}: cocoa restored {amount} · {points_before} → {points_after} points',
+            ctx.guild, f'{ctx.author.mention} restored {amount} points with cocoa · {points_before} → {points_after} points',
         )
         await self.send_art(ctx, '☕ Warm and toasty!', f'Restored **{amount} points**.')
 
