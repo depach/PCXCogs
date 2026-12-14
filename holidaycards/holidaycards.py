@@ -10,7 +10,7 @@ from redbot.core import commands, Config
 log = logging.getLogger('red.holidaycards')
 ASSETS = Path(__file__).parent / 'assets'
 CARDS = {
-    'uk': ("❄️ Season's Greetings from UK!", "May your holidays be filled with wonderful company, unforgettable moments, and a little Christmas magic. Wherever you're celebrating this year, sending you plenty of warmth, happiness, and holiday cheer!"),
+    'uk': ("❄️ Season's Greetings from ukSpeedo!", "May your holidays be filled with wonderful company, unforgettable moments, and a little Christmas magic. Wherever you're celebrating this year, sending you plenty of warmth, happiness, and holiday cheer!"),
     'steve': ('🎄 Merry and Bright with Steve!', 'May the little joys of the season remind you of all the wonderful things life has to offer. Wishing our lovely Gaybors a Christmas filled with kindness, laughter, and love.'),
     'declan': ('🥂 A Christmas Toast from Declan!', "Here's to the friendships we've made, the memories we've shared, and the adventures still to come. Wishing everyone a beautiful Christmas and a fabulous new year!"),
     'lopa': ('☕ Warm Holiday Wishes from Lopa!', 'May your days be cozy, your hearts be full, and your holidays be sprinkled with happiness. Sending a little extra love to every Gaybor this Christmas season.'),
