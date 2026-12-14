@@ -120,7 +120,7 @@ class HolidayCardsPanel(discord.ui.View):
     async def test_broadcast(self, interaction, _button):
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            await self.cog.send_test_card(interaction.channel)
+            await self.cog.send_test_card(interaction.channel, actor=interaction.user)
         except (discord.HTTPException, OSError):
             await interaction.edit_original_response(content="Could not send a test card in this channel.")
         else:
@@ -130,6 +130,22 @@ class HolidayCardsPanel(discord.ui.View):
     async def reload_settings(self, interaction, _button):
         await interaction.response.defer()
         await self.refresh(interaction)
+
+    @discord.ui.select(
+        cls=discord.ui.ChannelSelect,
+        channel_types=[discord.ChannelType.text, discord.ChannelType.news],
+        placeholder="Set logging channel", row=3,
+    )
+    async def select_log_channel(self, interaction, select):
+        await interaction.response.defer()
+        feedback = await self.cog.configure_log_channel(interaction.guild, select.values[0].id)
+        await self.refresh(interaction, feedback)
+
+    @discord.ui.button(label="Disable Logging", style=discord.ButtonStyle.secondary, row=4)
+    async def clear_log_channel(self, interaction, _button):
+        await interaction.response.defer()
+        feedback = await self.cog.configure_log_channel(interaction.guild, 0)
+        await self.refresh(interaction, feedback)
 
 
 class HolidayCardsTiming(discord.ui.Modal, title="Holiday Card Timing"):
@@ -177,7 +193,7 @@ class HolidayCards(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.config = Config.get_conf(self, identifier=7284916033, force_registration=True)
-        self.config.register_guild(enabled=False, channels=[], minimum=60, maximum=120, lifespan=600, next_drop=0, remaining=[], last='')
+        self.config.register_guild(enabled=False, channels=[], minimum=60, maximum=120, lifespan=600, next_drop=0, remaining=[], last='', log_channel=0)
         self.lock = asyncio.Lock()
         self.task = None
         self.panels = set()
@@ -204,7 +220,37 @@ class HolidayCards(commands.Cog):
         embed.set_image(url='attachment://' + filename)
         embed.set_footer(text='With Love, The Gayborhood Staff')
         attachment = discord.File(ASSETS / filename, filename=filename)
-        await channel.send(embed=embed, file=attachment, delete_after=lifespan, allowed_mentions=discord.AllowedMentions.none())
+        return await channel.send(embed=embed, file=attachment, delete_after=lifespan, allowed_mentions=discord.AllowedMentions.none())
+
+    async def configure_log_channel(self, guild, channel_id):
+        if channel_id:
+            channel = guild.get_channel(channel_id)
+            if not isinstance(channel, discord.TextChannel) or guild.me is None:
+                return 'Select an accessible text channel for HolidayCards logs.'
+            permissions = channel.permissions_for(guild.me)
+            if not (permissions.view_channel and permissions.send_messages):
+                return f'I need permission to view and send messages in <#{channel_id}>.'
+        async with self.lock:
+            await self.config.guild(guild).log_channel.set(channel_id)
+        if channel_id:
+            return f'HolidayCards logs will go to <#{channel_id}>.'
+        return 'HolidayCards logging is off.'
+
+    async def log_card(self, message, name, *, actor=None):
+        guild = message.guild
+        try:
+            channel_id = await self.config.guild(guild).log_channel()
+            if not channel_id:
+                return
+            channel = self.bot.get_partial_messageable(channel_id)
+            event = f'**Test card sent** by {actor.mention}' if actor else '**Holiday card broadcast**'
+            await channel.send(
+                f'{event} in <#{message.channel.id}> · {CARDS[name][0]} · [View card]({message.jump_url})',
+                allowed_mentions=discord.AllowedMentions.none(),
+                suppress_embeds=True,
+            )
+        except Exception:
+            log.warning('Could not send a HolidayCards log in guild %s.', guild.id, exc_info=True)
 
     async def loop(self):
         await self.bot.wait_until_red_ready()
@@ -230,10 +276,11 @@ class HolidayCards(commands.Cog):
                             remaining = list(CARDS)
                         choices = [n for n in remaining if n != s['last']] or remaining
                         name = random.choice(choices)
-                        await self.send_card(random.choice(channels), name, s['lifespan'])
+                        message = await self.send_card(random.choice(channels), name, s['lifespan'])
                         remaining.remove(name)
                         await c.remaining.set(remaining)
                         await c.last.set(name)
+                    await self.log_card(message, name)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -327,16 +374,27 @@ class HolidayCards(commands.Cog):
     async def stop(self, ctx):
         await ctx.send(await self.set_broadcasts(ctx.guild, enabled=False))
 
-    async def send_test_card(self, channel, name=None):
+    async def send_test_card(self, channel, name=None, *, actor):
         name = name or random.choice(list(CARDS))
-        await self.send_card(channel, name, await self.config.guild(channel.guild).lifespan())
+        message = await self.send_card(channel, name, await self.config.guild(channel.guild).lifespan())
+        await self.log_card(message, name, actor=actor)
 
     @holidaycards.command()
     async def test(self, ctx, moderator: str = ''):
         name = moderator.lower()
         if name and name not in CARDS:
             return await ctx.send('Choose: ' + ', '.join(CARDS))
-        await self.send_test_card(ctx.channel, name)
+        await self.send_test_card(ctx.channel, name, actor=ctx.author)
+
+    @holidaycards.command()
+    async def logchannel(self, ctx, channel: discord.TextChannel):
+        """Set the channel for HolidayCards logs."""
+        await ctx.send(await self.configure_log_channel(ctx.guild, channel.id))
+
+    @holidaycards.command()
+    async def nologchannel(self, ctx):
+        """Disable HolidayCards logging."""
+        await ctx.send(await self.configure_log_channel(ctx.guild, 0))
 
     @holidaycards.command()
     async def status(self, ctx):
@@ -350,6 +408,9 @@ class HolidayCards(commands.Cog):
         embed.add_field(name='Broadcast Status', value='Enabled' if s['enabled'] else 'Disabled')
         embed.add_field(name='Broadcast Frequency', value=f"{s['minimum']}–{s['maximum']} minutes")
         embed.add_field(name='Message Lifespan', value=f"{s['lifespan']//60} minutes")
+        embed.add_field(
+            name='Logging Channel', value=f'<#{s["log_channel"]}>' if s['log_channel'] else 'Off',
+        )
         embed.add_field(name='Designated Channels', value=' '.join(f'<#{i}>' for i in s['channels'])[:1024] or 'None', inline=False)
         if s['enabled']:
             embed.add_field(name='Next Scheduled Broadcast', value=f"<t:{int(s['next_drop'])}:R>")
