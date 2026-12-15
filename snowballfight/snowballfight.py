@@ -380,7 +380,7 @@ class SnowballFight(commands.Cog):
     async def snow(self, ctx: commands.Context):
         """Snowball fight commands."""
 
-    @snow.command(name='join')
+    @snow.command(name='join', with_app_command=False)
     async def join(self, ctx: commands.Context):
         """Join the snowball fight."""
         await ctx.defer()
@@ -390,7 +390,7 @@ class SnowballFight(commands.Cog):
             await self.config.member(ctx.author).joined.set(True)
         await ctx.send('❄️ You joined the snowball fight!')
 
-    @snow.command(name='leave')
+    @snow.command(name='leave', with_app_command=False)
     async def leave(self, ctx: commands.Context):
         """Leave the snowball fight and keep your inventory."""
         await ctx.defer()
