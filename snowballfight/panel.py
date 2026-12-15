@@ -133,6 +133,11 @@ class SnowballFightPanel(discord.ui.View):
         feedback = await self.cog.set_join_required(interaction.guild)
         await self.refresh(interaction, feedback)
 
+    @discord.ui.button(label='Throw Cooldown', style=discord.ButtonStyle.secondary, row=4)
+    async def throw_cooldown(self, interaction: discord.Interaction, _button: discord.ui.Button):
+        seconds = await self.cog.config.guild(interaction.guild).throw_cooldown_seconds()
+        await interaction.response.send_modal(SnowballThrowCooldown(self, seconds))
+
     @discord.ui.button(label='Snow Daddy Immunity', style=discord.ButtonStyle.secondary, row=4)
     async def shield_immunity(self, interaction: discord.Interaction, _button: discord.ui.Button):
         minutes = await self.cog.config.guild(interaction.guild).shield_immunity_minutes()
@@ -213,4 +218,27 @@ class SnowballShieldImmunity(discord.ui.Modal, title='Snow Daddy immunity'):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         feedback = await self.panel.cog.set_shield_immunity(interaction.guild, minutes)
+        await self.panel.refresh(interaction, feedback)
+
+
+class SnowballThrowCooldown(discord.ui.Modal, title='Throw cooldown'):
+    def __init__(self, panel, seconds):
+        super().__init__(timeout=300)
+        self.panel = panel
+        self.seconds = discord.ui.TextInput(
+            label='Seconds between throws', default=str(seconds), placeholder='0 disables the cooldown',
+        )
+        self.add_item(self.seconds)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await self.panel.interaction_check(interaction)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            seconds = int(self.seconds.value)
+        except ValueError:
+            await interaction.response.send_message('Enter a whole number of seconds.', ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        feedback = await self.panel.cog.set_throw_cooldown(interaction.guild, seconds)
         await self.panel.refresh(interaction, feedback)

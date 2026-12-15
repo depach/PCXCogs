@@ -94,8 +94,8 @@ class SnowballFight(commands.Cog):
         self.bot = bot
         self.artwork_dir = cog_data_path(self)
         self.config = Config.get_conf(self, identifier=763920184652, force_registration=True)
-        self.config.register_guild(enabled=False, channels=[], minimum=300, maximum=900, audit=0, damage=15, critical=30, recovery=25, cooldown=300, immunity=900, shield_immunity_minutes=720, bonus=20, require_join=False, test_mode_since=0)
-        self.config.register_guild(inventory_limit=100)
+        self.config.register_guild(enabled=False, channels=[], minimum=300, maximum=900, audit=0, damage=15, critical=30, recovery=25, shield_immunity_minutes=720, bonus=20, require_join=False, test_mode_since=0)
+        self.config.register_guild(inventory_limit=100, throw_cooldown_seconds=10)
         self.config.register_member(joined=False, snowballs=0, cocoa=0, shield=0, lost=0, last_throw=0, protected_until=0)
         self.config.register_global(pending_drops={})
         self.locks = {}
@@ -456,18 +456,15 @@ class SnowballFight(commands.Cog):
                 return await ctx.send('Both players must join the snowball fight first.')
             if not a['snowballs']:
                 return await ctx.send('You need a snowball to throw.')
+            ready_at = a['last_throw'] + s['throw_cooldown_seconds']
+            if now < ready_at:
+                return await ctx.send(f'You can throw again <t:{ready_at}:R>.')
             target_score = hunt.config.member(target).score
             score = await target_score()
             state = self.combat_state(score, t)
-            cooldown_until = a['last_throw'] + s['cooldown']
             protected_until = self.immunity_expiry(state, s['test_mode_since'])
-            blockers = []
-            if now < cooldown_until:
-                blockers.append(f'You can throw again <t:{cooldown_until}:R>.')
             if now < protected_until:
-                blockers.append(f'That player is immune until <t:{protected_until}:t> (<t:{protected_until}:R>).')
-            if blockers:
-                return await ctx.send(' '.join(blockers))
+                return await ctx.send(f'That player is immune until <t:{protected_until}:t> (<t:{protected_until}:R>).')
             if score['points'] <= 0:
                 return await ctx.send('That player has no points to lose.')
 
@@ -490,19 +487,18 @@ class SnowballFight(commands.Cog):
                             shield_blocked = True
                             state['shield'] -= 1
                             immunity = s['shield_immunity_minutes'] * 60
+                            if s['test_mode_since']:
+                                immunity = TEST_IMMUNITY_SECONDS
+                            state['protection_started_at'] = now
+                            state['protected_until'] = now + immunity
                             title = '🛡️ Not on Daddy’s watch!'
                         else:
-                            immunity = s['immunity']
                             points_before = score['points']
                             loss = min(max(0, points_before), damage)
                             points_after = points_before - loss
                             score['points'] = points_after
                             state['lost'] += loss
                             title = '💥 Critical hit!' if roll >= 90 else '🎯 Direct hit!'
-                        if s['test_mode_since']:
-                            immunity = TEST_IMMUNITY_SECONDS
-                        state['protection_started_at'] = now
-                        state['protected_until'] = now + immunity
                 except Exception:
                     async with attacker.all() as data:
                         data['snowballs'] += 1
@@ -561,7 +557,7 @@ class SnowballFight(commands.Cog):
         status = 'on' if settings['enabled'] else 'off'
         audit = f'<#{settings["audit"]}>' if settings['audit'] else 'Off'
         participation = 'Join required' if settings['require_join'] else 'Open to everyone'
-        test_mode = 'On (2-minute immunity)' if settings['test_mode_since'] else 'Off'
+        test_mode = 'On (2-minute shield immunity)' if settings['test_mode_since'] else 'Off'
         channels = settings['channels']
         channel_list = '\n'.join(f'- <#{channel_id}>' for channel_id in channels[:channel_limit])
         if not channel_list:
@@ -575,6 +571,7 @@ class SnowballFight(commands.Cog):
             f'**Audit channel** {audit}\n'
             f'**Participation** {participation}\n'
             f'**Inventory limit** {settings["inventory_limit"]} per item\n'
+            f'**Throw cooldown** {settings["throw_cooldown_seconds"]} seconds\n'
             f'**Snow Daddy immunity** {settings["shield_immunity_minutes"]} minutes\n'
             f'**Test mode** {test_mode}\n\n'
             f'**Drop and combat channels**\n{channel_list}'
@@ -702,6 +699,19 @@ class SnowballFight(commands.Cog):
         """Set the maximum held per item type."""
         await ctx.send(await self.set_inventory_limit(ctx.guild, limit))
 
+    async def set_throw_cooldown(self, guild, seconds):
+        if seconds < 0:
+            return 'Enter zero or more seconds for the throw cooldown.'
+        async with self.lock(guild.id):
+            await self.config.guild(guild).throw_cooldown_seconds.set(seconds)
+        return f'Throw cooldown set to {seconds} seconds.' if seconds else 'Throw cooldown disabled.'
+
+    @snow.command(name='cooldown', aliases=['throwcooldown'], with_app_command=False)
+    @commands.admin_or_permissions(administrator=True)
+    async def throw_cooldown(self, ctx, seconds: int):
+        """Set seconds between throws per player. Use 0 to disable."""
+        await ctx.send(await self.set_throw_cooldown(ctx.guild, seconds))
+
     async def set_shield_immunity(self, guild, minutes):
         if minutes < 0:
             return 'Enter zero or more minutes for Snow Daddy immunity.'
@@ -722,13 +732,13 @@ class SnowballFight(commands.Cog):
                 enabled = not active_since
             settings['test_mode_since'] = (active_since or int(time.time())) if enabled else 0
         if enabled:
-            return 'SnowballFight test mode is on. Immunity lasts 2 minutes.'
-        return 'SnowballFight test mode is off. Normal immunity durations apply.'
+            return 'SnowballFight test mode is on. Shield immunity lasts 2 minutes.'
+        return 'SnowballFight test mode is off. The configured shield duration applies.'
 
     @snow.command(name='testmode', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def test_mode(self, ctx, enabled: bool):
-        """Turn the two-minute immunity test mode on or off."""
+        """Turn the two-minute shield immunity test mode on or off."""
         await ctx.send(await self.set_test_mode(ctx.guild, enabled))
 
     @snow.command(name='start', with_app_command=False)
