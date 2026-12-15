@@ -1010,7 +1010,7 @@ class HolidayHunt(commands.Cog):
         async with first.get_lock(), second.get_lock():
             balance = await sender_score.points()
             if balance < number:
-                return False
+                return None
             recipient_balance = await recipient_score.points()
             await sender_score.points.set(balance - number)
             try:
@@ -1018,7 +1018,7 @@ class HolidayHunt(commands.Cog):
             except (Exception, asyncio.CancelledError):
                 await sender_score.points.set(balance)
                 raise
-        return True
+        return balance, recipient_balance
 
     @holiday.command(name='gift')
     async def gift(self, ctx: commands.Context, user: discord.Member, number: int):
@@ -1030,15 +1030,20 @@ class HolidayHunt(commands.Cog):
 
         await ctx.defer()
         try:
-            transferred = await self.transfer_points(ctx.author, user, number)
+            balances = await self.transfer_points(ctx.author, user, number)
         except Exception:
             log.exception('Could not transfer HolidayHunt points in guild %s.', ctx.guild.id)
             return await ctx.send('The point transfer could not be completed.')
-        if not transferred:
+        if balances is None:
             return await ctx.send('You do not have enough HolidayHunt points.')
 
+        sender_before, recipient_before = balances
         content = f'{ctx.author.mention} gifted **{number:,} points** to {user.mention}.'
-        await self.send_gift_log(ctx.guild.id, content)
+        await self.send_gift_log(
+            ctx.guild.id,
+            f'{content} · Sender **{sender_before:,} → {sender_before - number:,}**'
+            f' · Recipient **{recipient_before:,} → {recipient_before + number:,}**',
+        )
         await ctx.send(f'🎁 {content}', allowed_mentions=discord.AllowedMentions.none())
 
     @holiday.command(name='exportpoints', aliases=['export'], with_app_command=False)
