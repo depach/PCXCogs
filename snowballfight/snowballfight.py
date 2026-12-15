@@ -6,6 +6,7 @@ import random
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Literal
 from zipfile import BadZipFile, ZipFile
 
 import discord
@@ -24,8 +25,14 @@ CLAIMED_LIFETIME = 60
 DROP_CLEANUP_RETRY = 300
 TEST_IMMUNITY_SECONDS = 120
 SHIELD_TITLE = '🛡️ Not on Daddy’s watch!'
-ITEMS = [('snowball', 65), ('stash', 15), ('cocoa', 15), ('shield', 5)]
-TITLES = {'snowball':'❄️ Snowball!', 'stash':'☃️ Snowball stash!', 'cocoa':"☕ Baby, It's Cold Outside!", 'shield':"🛡️ Who's Your Snow Daddy?"}
+ITEMS = [('snowball', 65), ('stash', 15), ('cocoa', 15), ('shield', 4), ('coal', 1)]
+TITLES = {
+    'snowball': '❄️ Snowball!',
+    'stash': '☃️ Snowball stash!',
+    'cocoa': "☕ Baby, It's Cold Outside!",
+    'shield': "🛡️ Who's Your Snow Daddy?",
+    'coal': '🪨 Lump of coal!',
+}
 
 
 def artwork_extension(data: bytes) -> str | None:
@@ -67,7 +74,7 @@ class Drop(discord.ui.View):
         item_name = (
             'snowballs' if self.item in ('snowball', 'stash')
             else 'Snow Daddy shields' if self.item == 'shield'
-            else 'cocoa'
+            else self.item
         )
         await self.cog.audit(
             interaction.guild,
@@ -97,7 +104,7 @@ class SnowballFight(commands.Cog):
         self.config = Config.get_conf(self, identifier=763920184652, force_registration=True)
         self.config.register_guild(enabled=False, channels=[], minimum=300, maximum=900, audit=0, damage=15, critical=30, recovery=25, shield_immunity_minutes=720, bonus=20, require_join=False, test_mode_since=0)
         self.config.register_guild(inventory_limit=100, throw_cooldown_seconds=10)
-        self.config.register_member(joined=False, snowballs=0, cocoa=0, shield=0, lost=0, last_throw=0, protected_until=0)
+        self.config.register_member(joined=False, snowballs=0, coal=0, cocoa=0, shield=0, lost=0, last_throw=0, protected_until=0)
         self.config.register_global(pending_drops={})
         self.locks = {}
         self.views = set()
@@ -145,12 +152,13 @@ class SnowballFight(commands.Cog):
     async def award(self, member, item):
         """Award an item and return the inventory count before and after."""
         limit = await self.config.guild(member.guild).inventory_limit()
-        if item in ('snowball', 'stash'):
-            count = 1 if item == 'snowball' else 3
+        if item in ('snowball', 'stash', 'coal'):
+            key = 'coal' if item == 'coal' else 'snowballs'
+            count = 3 if item == 'stash' else 1
             async with self.config.member(member).all() as data:
-                before = data['snowballs']
+                before = data[key]
                 after = before + min(count, max(0, limit - before))
-                data['snowballs'] = after
+                data[key] = after
             return before, after
 
         hunt = self.hunt()
@@ -230,9 +238,10 @@ class SnowballFight(commands.Cog):
         item = item or random.choices([i[0] for i in ITEMS], weights=[i[1] for i in ITEMS])[0]
         self.views = {v for v in self.views if not v.is_finished()}
         view = Drop(self, item)
-        embed = discord.Embed(
-            title=TITLES[item], description='First eligible player to claim wins!', color=SNOW_EMBED_COLOR,
-        )
+        description = 'First eligible player to claim wins!'
+        if item == 'coal':
+            description += '\nChoose coal in `/snow throw` to bypass Snow Daddy’s protection.'
+        embed = discord.Embed(title=TITLES[item], description=description, color=SNOW_EMBED_COLOR)
         message = await channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
         self.views.add(view)
         expires_at = message.created_at.timestamp() + DROP_LIFETIME
@@ -380,7 +389,7 @@ class SnowballFight(commands.Cog):
     async def snow(self, ctx: commands.Context):
         """Snowball fight commands."""
 
-    @snow.command(name='join')
+    @snow.command(name='join', with_app_command=False)
     async def join(self, ctx: commands.Context):
         """Join the snowball fight."""
         await ctx.defer()
@@ -390,7 +399,7 @@ class SnowballFight(commands.Cog):
             await self.config.member(ctx.author).joined.set(True)
         await ctx.send('❄️ You joined the snowball fight!')
 
-    @snow.command(name='leave')
+    @snow.command(name='leave', with_app_command=False)
     async def leave(self, ctx: commands.Context):
         """Leave the snowball fight and keep your inventory."""
         await ctx.defer()
@@ -411,7 +420,10 @@ class SnowballFight(commands.Cog):
             data = await self.config.member(ctx.author).all()
             score = await hunt.config.member(ctx.author).score()
             state = self.combat_state(score, data)
-        await ctx.send(f"❄️ Snowballs: {data['snowballs']} | ☕ Cocoa: {state['cocoa']} | 🛡️ Snow Daddy: {state['shield']} | Recoverable points: {state['lost']}")
+        await ctx.send(
+            f"❄️ Snowballs: {data['snowballs']} | 🪨 Coal: {data['coal']} | ☕ Cocoa: {state['cocoa']} | "
+            f"🛡️ Snow Daddy: {state['shield']} | Recoverable points: {state['lost']}"
+        )
 
     @snow.command(name='exportinventory', aliases=['export'], with_app_command=False)
     @commands.guild_only()
@@ -432,22 +444,25 @@ class SnowballFight(commands.Cog):
         }
         output = io.StringIO(newline='')
         writer = csv.writer(output)
-        writer.writerow(('user_id', 'snowballs', 'cocoa', 'snow_daddy_shields', 'recoverable_points'))
+        writer.writerow(('user_id', 'snowballs', 'cocoa', 'snow_daddy_shields', 'recoverable_points', 'coal'))
         for user_id in sorted(inventories.keys() | combat_states.keys()):
             inventory = inventories.get(user_id, {})
             state = combat_states.get(user_id, inventory)
             writer.writerow((
                 user_id, inventory.get('snowballs', 0), state.get('cocoa', 0),
-                state.get('shield', 0), state.get('lost', 0),
+                state.get('shield', 0), state.get('lost', 0), inventory.get('coal', 0),
             ))
         await ctx.send(file=discord.File(
             io.BytesIO(output.getvalue().encode('utf-8')), filename='snowballfight-inventory.csv',
         ))
 
     @snow.command(name='throw')
-    async def throw(self, ctx: commands.Context, target: discord.Member):
-        """Throw a snowball at another player."""
+    async def throw(self, ctx: commands.Context, target: discord.Member, item: Literal['snowball', 'coal'] = 'snowball'):
+        """Throw a snowball or choose coal to bypass Snow Daddy shields and immunity."""
         await ctx.defer()
+        coal = item == 'coal'
+        key = 'coal' if coal else 'snowballs'
+        projectile = 'a lump of coal' if coal else 'a snowball'
         hunt = self.hunt()
         if not hunt or target.bot or target == ctx.author:
             return await ctx.send('Invalid target or HolidayHunt is not loaded.')
@@ -460,13 +475,13 @@ class SnowballFight(commands.Cog):
                 return await ctx.send('Snowball fights are not enabled here.')
             if s['require_join'] and not (a['joined'] and t['joined']):
                 return await ctx.send('Both players must join the snowball fight first.')
-            if not a['snowballs']:
-                return await ctx.send('You need a snowball to throw.')
+            if not a[key]:
+                return await ctx.send(f'You need {projectile} to throw.')
             target_score = hunt.config.member(target).score
             score = await target_score()
             state = self.combat_state(score, t)
             protected_until = self.immunity_expiry(state, s['test_mode_since'])
-            if now < protected_until:
+            if not coal and now < protected_until:
                 return await self.send_art(
                     ctx, SHIELD_TITLE, self.shield_message(target, protected_until),
                     kind='shield', thumbnail=True,
@@ -481,7 +496,7 @@ class SnowballFight(commands.Cog):
             damage = s['damage'] if roll < 65 else (0 if roll < 90 else s['critical'])
             attacker = self.config.member(ctx.author)
             async with attacker.all() as data:
-                data['snowballs'] -= 1
+                data[key] -= 1
                 data['last_throw'] = now
 
             loss = 0
@@ -492,7 +507,7 @@ class SnowballFight(commands.Cog):
                 try:
                     async with target_score() as score:
                         state = self.combat_state(score, t)
-                        if state['shield']:
+                        if not coal and state['shield']:
                             shield_blocked = True
                             state['shield'] -= 1
                             immunity = s['shield_immunity_minutes'] * 60
@@ -511,17 +526,18 @@ class SnowballFight(commands.Cog):
                             title = '💥 Critical hit!' if roll >= 90 else '🎯 Direct hit!'
                 except Exception:
                     async with attacker.all() as data:
-                        data['snowballs'] += 1
+                        data[key] += 1
                         data['last_throw'] = a['last_throw']
                     raise
-        desc = f'{ctx.author.mention} threw a snowball at {target.mention}. **{loss} points lost.**'
+        desc = f'{ctx.author.mention} threw {projectile} at {target.mention}. **{loss} points lost.**'
         if shield_blocked and protected_until > now:
             desc += '\n' + self.shield_message(target, protected_until)
-        audit_message = f'{ctx.author.mention} → {target.mention} · {title} · {loss} points lost'
+        audit_message = f'{ctx.author.mention} → {target.mention} · {item} · {title} · {loss} points lost'
         if loss:
             audit_message += f' · {points_before} → {points_after} points'
         await self.audit(ctx.guild, audit_message)
-        await self.send_art(ctx, title, desc, kind='shield' if shield_blocked else None)
+        artwork_kind = 'coal' if coal else None
+        await self.send_art(ctx, title, desc, kind='shield' if shield_blocked else artwork_kind)
 
     @snow.command(name='cocoa')
     async def cocoa(self, ctx: commands.Context):
@@ -768,7 +784,7 @@ class SnowballFight(commands.Cog):
     @snow.command(name='drop', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
     async def manual(self, ctx, item: str = 'snowball', channel: discord.TextChannel | discord.Thread | None = None):
-        """Drop a snowball, stash, cocoa, or shield here or in a selected channel."""
+        """Drop a snowball, stash, cocoa, shield, or coal here or in a selected channel."""
         item = item.casefold()
         if item not in TITLES:
             return await ctx.send(f'Choose a drop item: {", ".join(TITLES)}.')
@@ -805,6 +821,13 @@ class SnowballFight(commands.Cog):
         """Attach images for Snow Daddy shield blocks, or use clear."""
         await self.configure_artwork(ctx, action, kind='shield')
 
+    @snow.command(name='coalartwork', with_app_command=False)
+    @commands.guild_only()
+    @commands.admin_or_permissions(administrator=True)
+    async def coal_artwork(self, ctx, action: str = ''):
+        """Attach images to replace the random coal throw artwork, or use clear."""
+        await self.configure_artwork(ctx, action, kind='coal')
+
     @snow.command(name='cocoaartwork', with_app_command=False)
     @commands.guild_only()
     @commands.admin_or_permissions(administrator=True)
@@ -820,6 +843,7 @@ class SnowballFight(commands.Cog):
         title = {
             None: 'SnowballFight artwork',
             'shield': 'Snow Daddy shield artwork',
+            'coal': 'Coal throw artwork',
             'cocoa': 'Cocoa recovery artwork',
         }[kind]
         if action.casefold() == 'clear' and not attachments:
@@ -885,7 +909,7 @@ class SnowballFight(commands.Cog):
     async def storm(
         self, ctx, channel: discord.TextChannel | discord.Thread, number: int = 10, item: str | None = None,
     ):
-        """Drop multiple collectibles. Optionally specify snowball, stash, cocoa, or shield."""
+        """Drop multiple collectibles. Optionally specify snowball, stash, cocoa, shield, or coal."""
         if item is not None:
             item = item.casefold()
             if item not in TITLES:
