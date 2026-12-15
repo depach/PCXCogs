@@ -412,17 +412,20 @@ class SnowballFight(commands.Cog):
     @snow.command(name='inventory')
     async def inventory(self, ctx: commands.Context):
         """Check your items and recoverable points."""
-        await ctx.defer(ephemeral=True)
+        private = ctx.interaction is not None
+        if private:
+            await ctx.defer(ephemeral=True)
         hunt = self.hunt()
         if hunt is None:
-            return await ctx.send('Load HolidayHunt to view your inventory.')
+            return await ctx.send('Load HolidayHunt to view your inventory.', ephemeral=private)
         async with self.lock(ctx.guild.id):
             data = await self.config.member(ctx.author).all()
             score = await hunt.config.member(ctx.author).score()
             state = self.combat_state(score, data)
         await ctx.send(
             f"❄️ Snowballs: {data['snowballs']} | 🪨 Coal: {data['coal']} | ☕ Cocoa: {state['cocoa']} | "
-            f"🛡️ Snow Daddy: {state['shield']} | Recoverable points: {state['lost']}"
+            f"🛡️ Snow Daddy: {state['shield']} | Recoverable points: {state['lost']}",
+            ephemeral=private,
         )
 
     @snow.command(name='exportinventory', aliases=['export'], with_app_command=False)
