@@ -1015,11 +1015,18 @@ class HolidayHunt(commands.Cog):
             io.BytesIO(output.getvalue().encode('utf-8')), filename='holidayhunt-points.csv',
         ))
 
-    @holiday.command(name='leaderboard', with_app_command=False)
-    async def leaderboard(self, ctx):
+    @holiday.command(name='leaderboard')
+    async def leaderboard(self, ctx: commands.Context):
+        """Show the top 10 HolidayHunt players in this server."""
+        private = ctx.interaction is not None
+        if private:
+            await ctx.defer(ephemeral=True)
         members = await self.config.all_members(ctx.guild)
         rows = sorted(members.items(), key=lambda row: (row[1]['score']['points'], row[1]['score']['gifts']), reverse=True)
         lines = [f'{i}. <@{uid}> — **{data["score"]["points"]} points**' for i,(uid,data) in enumerate(rows[:10],1) if data['score']['points'] > 0]
         embed = discord.Embed(title="🏆 Santa's Nice List", description='\n'.join(lines) or 'No gifts collected yet!', color=0xFFD700)
         file = self.art(embed, 'leaderboard.png')
-        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none(), **({'file':file} if file else {}))
+        await ctx.send(
+            embed=embed, ephemeral=private, allowed_mentions=discord.AllowedMentions.none(),
+            **({'file': file} if file else {}),
+        )
