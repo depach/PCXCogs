@@ -23,7 +23,7 @@ DROP_LIFETIME = 180
 CLAIMED_LIFETIME = 60
 DROP_CLEANUP_RETRY = 300
 TEST_IMMUNITY_SECONDS = 120
-ITEMS = [('snowball', 65), ('stash', 15), ('cocoa', 10), ('shield', 10)]
+ITEMS = [('snowball', 65), ('stash', 15), ('cocoa', 15), ('shield', 5)]
 TITLES = {'snowball':'❄️ Snowball!', 'stash':'☃️ Snowball stash!', 'cocoa':"☕ Baby, It's Cold Outside!", 'shield':"🛡️ Who's Your Snow Daddy?"}
 
 
