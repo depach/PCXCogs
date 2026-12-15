@@ -23,6 +23,7 @@ DROP_LIFETIME = 180
 CLAIMED_LIFETIME = 60
 DROP_CLEANUP_RETRY = 300
 TEST_IMMUNITY_SECONDS = 120
+SHIELD_TITLE = '🛡️ Not on Daddy’s watch!'
 ITEMS = [('snowball', 65), ('stash', 15), ('cocoa', 15), ('shield', 5)]
 TITLES = {'snowball':'❄️ Snowball!', 'stash':'☃️ Snowball stash!', 'cocoa':"☕ Baby, It's Cold Outside!", 'shield':"🛡️ Who's Your Snow Daddy?"}
 
@@ -196,7 +197,11 @@ class SnowballFight(commands.Cog):
                         return archive.read(image)
             return b''
 
-    async def send_art(self, ctx, title, description, *, kind=None):
+    @staticmethod
+    def shield_message(target, until):
+        return f'{target.mention} is immune until <t:{until}:t> (<t:{until}:R>).'
+
+    async def send_art(self, ctx, title, description, *, kind=None, thumbnail=False):
         embed = discord.Embed(title=title, description=description, color=SNOW_EMBED_COLOR)
         guild = ctx.guild
         attachment = {}
@@ -215,7 +220,8 @@ class SnowballFight(commands.Cog):
                 extension = artwork_extension(data)
                 if extension is not None and len(data) <= ARTWORK_LIMIT:
                     filename = f'snowball-artwork.{extension}'
-                    embed.set_image(url=f'attachment://{filename}')
+                    set_art = embed.set_thumbnail if thumbnail else embed.set_image
+                    set_art(url=f'attachment://{filename}')
                     attachment['file'] = discord.File(io.BytesIO(data), filename=filename)
                     break
         return await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none(), **attachment)
@@ -456,15 +462,18 @@ class SnowballFight(commands.Cog):
                 return await ctx.send('Both players must join the snowball fight first.')
             if not a['snowballs']:
                 return await ctx.send('You need a snowball to throw.')
-            ready_at = a['last_throw'] + s['throw_cooldown_seconds']
-            if now < ready_at:
-                return await ctx.send(f'You can throw again <t:{ready_at}:R>.')
             target_score = hunt.config.member(target).score
             score = await target_score()
             state = self.combat_state(score, t)
             protected_until = self.immunity_expiry(state, s['test_mode_since'])
             if now < protected_until:
-                return await ctx.send(f'That player is immune until <t:{protected_until}:t> (<t:{protected_until}:R>).')
+                return await self.send_art(
+                    ctx, SHIELD_TITLE, self.shield_message(target, protected_until),
+                    kind='shield', thumbnail=True,
+                )
+            ready_at = a['last_throw'] + s['throw_cooldown_seconds']
+            if now < ready_at:
+                return await ctx.send(f'You can throw again <t:{ready_at}:R>.')
             if score['points'] <= 0:
                 return await ctx.send('That player has no points to lose.')
 
@@ -490,8 +499,9 @@ class SnowballFight(commands.Cog):
                             if s['test_mode_since']:
                                 immunity = TEST_IMMUNITY_SECONDS
                             state['protection_started_at'] = now
-                            state['protected_until'] = now + immunity
-                            title = '🛡️ Not on Daddy’s watch!'
+                            protected_until = now + immunity
+                            state['protected_until'] = protected_until
+                            title = SHIELD_TITLE
                         else:
                             points_before = score['points']
                             loss = min(max(0, points_before), damage)
@@ -505,6 +515,8 @@ class SnowballFight(commands.Cog):
                         data['last_throw'] = a['last_throw']
                     raise
         desc = f'{ctx.author.mention} threw a snowball at {target.mention}. **{loss} points lost.**'
+        if shield_blocked and protected_until > now:
+            desc += '\n' + self.shield_message(target, protected_until)
         audit_message = f'{ctx.author.mention} → {target.mention} · {title} · {loss} points lost'
         if loss:
             audit_message += f' · {points_before} → {points_after} points'
