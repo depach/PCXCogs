@@ -995,9 +995,14 @@ class HolidayHunt(commands.Cog):
     @holiday.command(name='points')
     async def points(self, ctx: commands.Context):
         """Show your HolidayHunt points and presents."""
-        await ctx.defer()
+        private = ctx.interaction is not None
+        if private:
+            await ctx.defer(ephemeral=True)
         score = await self.config.member(ctx.author).score()
-        await ctx.send(f"🎁 {ctx.author.mention}: **{score['points']} points**, {score['gifts']} presents.")
+        await ctx.send(
+            f"🎁 {ctx.author.mention}: **{score['points']} points**, {score['gifts']} presents.",
+            ephemeral=private,
+        )
 
     @holiday.command(name='exportpoints', aliases=['export'], with_app_command=False)
     @commands.guild_only()
