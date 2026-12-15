@@ -536,7 +536,8 @@ class SnowballFight(commands.Cog):
         if loss:
             audit_message += f' · {points_before} → {points_after} points'
         await self.audit(ctx.guild, audit_message)
-        await self.send_art(ctx, title, desc, kind='shield' if shield_blocked else None)
+        artwork_kind = 'coal' if coal else None
+        await self.send_art(ctx, title, desc, kind='shield' if shield_blocked else artwork_kind)
 
     @snow.command(name='cocoa')
     async def cocoa(self, ctx: commands.Context):
@@ -820,6 +821,13 @@ class SnowballFight(commands.Cog):
         """Attach images for Snow Daddy shield blocks, or use clear."""
         await self.configure_artwork(ctx, action, kind='shield')
 
+    @snow.command(name='coalartwork', with_app_command=False)
+    @commands.guild_only()
+    @commands.admin_or_permissions(administrator=True)
+    async def coal_artwork(self, ctx, action: str = ''):
+        """Attach images to replace the random coal throw artwork, or use clear."""
+        await self.configure_artwork(ctx, action, kind='coal')
+
     @snow.command(name='cocoaartwork', with_app_command=False)
     @commands.guild_only()
     @commands.admin_or_permissions(administrator=True)
@@ -835,6 +843,7 @@ class SnowballFight(commands.Cog):
         title = {
             None: 'SnowballFight artwork',
             'shield': 'Snow Daddy shield artwork',
+            'coal': 'Coal throw artwork',
             'cocoa': 'Cocoa recovery artwork',
         }[kind]
         if action.casefold() == 'clear' and not attachments:
