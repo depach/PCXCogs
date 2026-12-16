@@ -496,7 +496,7 @@ class SnowballFight(commands.Cog):
                 return await ctx.send('That player has no points to lose.')
 
             roll = random.randrange(100)
-            damage = s['damage'] if roll < 65 else (0 if roll < 90 else s['critical'])
+            damage = s['damage'] if roll < 85 else (0 if roll < 90 else s['critical'])
             attacker = self.config.member(ctx.author)
             async with attacker.all() as data:
                 data[key] -= 1
