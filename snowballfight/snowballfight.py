@@ -25,7 +25,7 @@ CLAIMED_LIFETIME = 60
 DROP_CLEANUP_RETRY = 300
 TEST_IMMUNITY_SECONDS = 120
 SHIELD_TITLE = '🛡️ Not on Daddy’s watch!'
-ITEMS = [('snowball', 65), ('stash', 15), ('cocoa', 15), ('shield', 4), ('coal', 1)]
+ITEMS = [('snowball', 66), ('stash', 16), ('cocoa', 16), ('shield', 1), ('coal', 1)]
 TITLES = {
     'snowball': '❄️ Snowball!',
     'stash': '☃️ Snowball stash!',
@@ -461,7 +461,7 @@ class SnowballFight(commands.Cog):
 
     @snow.command(name='throw')
     async def throw(self, ctx: commands.Context, target: discord.Member, item: Literal['snowball', 'coal'] = 'snowball'):
-        """Throw a snowball or choose coal to bypass Snow Daddy shields and immunity."""
+        """Throw a snowball or choose coal for 10× damage through Snow Daddy shields and immunity."""
         await ctx.defer()
         coal = item == 'coal'
         key = 'coal' if coal else 'snowballs'
@@ -496,7 +496,9 @@ class SnowballFight(commands.Cog):
                 return await ctx.send('That player has no points to lose.')
 
             roll = random.randrange(100)
-            damage = s['damage'] if roll < 65 else (0 if roll < 90 else s['critical'])
+            damage = s['damage'] if roll < 85 else (0 if roll < 90 else s['critical'])
+            if coal:
+                damage *= 10
             attacker = self.config.member(ctx.author)
             async with attacker.all() as data:
                 data[key] -= 1
