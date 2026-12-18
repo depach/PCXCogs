@@ -428,6 +428,59 @@ class SnowballFight(commands.Cog):
             ephemeral=private,
         )
 
+    async def inventory_rows(self, guild, hunt):
+        """Combine member inventories and HolidayHunt combat data for this server."""
+        async with self.lock(guild.id):
+            inventories = await self.config.all_members(guild)
+            scores = await hunt.config.all_members(guild)
+
+        combat_states = {
+            user_id: member['score']['snowballfight']
+            for user_id, member in scores.items() if 'snowballfight' in member['score']
+        }
+        rows = {}
+        for user_id in sorted(inventories.keys() | combat_states.keys()):
+            inventory = inventories.get(user_id, {})
+            state = combat_states.get(user_id, inventory)
+            rows[user_id] = {
+                'snowballs': inventory.get('snowballs', 0), 'coal': inventory.get('coal', 0),
+                'cocoa': state.get('cocoa', 0), 'shields': state.get('shield', 0),
+                'recoverable': state.get('lost', 0),
+            }
+        return rows
+
+    @snow.command(name='leaderboard', with_app_command=False)
+    @commands.mod()
+    async def leaderboard(self, ctx: commands.Context, sort_by: str = 'snowballs', count: int = 10):
+        """Rank 1–100 players by snowballs (default), coal, cocoa, shields, or recoverable points.
+
+        Example: [p]snow leaderboard coal 25
+        """
+        if not 1 <= count <= 100:
+            return await ctx.send('Choose between 1 and 100 entries.')
+        labels = {
+            'snowballs': '❄️ Snowballs', 'coal': '🪨 Coal', 'cocoa': '☕ Cocoa',
+            'shields': '🛡️ Snow Daddy shields', 'recoverable': '❤️ Recoverable points',
+        }
+        sort_by = sort_by.casefold()
+        sort_by = {'snowball': 'snowballs', 'shield': 'shields', 'lost': 'recoverable'}.get(sort_by, sort_by)
+        if sort_by not in labels:
+            return await ctx.send(f'Choose a ranking category: {", ".join(labels)}.')
+        hunt = self.hunt()
+        if hunt is None:
+            return await ctx.send('Load HolidayHunt to view the SnowballFight leaderboard.')
+        rows = await self.inventory_rows(ctx.guild, hunt)
+        ranked = sorted(
+            ((uid, row[sort_by]) for uid, row in rows.items() if row[sort_by] > 0),
+            key=lambda entry: entry[1], reverse=True,
+        )
+        lines = [f'{rank}. <@{uid}> — **{amount}**' for rank, (uid, amount) in enumerate(ranked[:count], 1)]
+        for page in pagify('\n'.join(lines) or 'No entries yet!', page_length=4000):
+            embed = discord.Embed(
+                title=f'{labels[sort_by]} leaderboard', description=page, color=SNOW_EMBED_COLOR,
+            )
+            await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
     @snow.command(name='exportinventory', aliases=['export'], with_app_command=False)
     @commands.guild_only()
     @commands.admin_or_permissions(administrator=True)
@@ -436,25 +489,12 @@ class SnowballFight(commands.Cog):
         hunt = self.hunt()
         if hunt is None:
             return await ctx.send('Load HolidayHunt to export SnowballFight inventories.')
-
-        async with self.lock(ctx.guild.id):
-            inventories = await self.config.all_members(ctx.guild)
-            scores = await hunt.config.all_members(ctx.guild)
-
-        combat_states = {
-            user_id: member['score']['snowballfight']
-            for user_id, member in scores.items() if 'snowballfight' in member['score']
-        }
+        rows = await self.inventory_rows(ctx.guild, hunt)
         output = io.StringIO(newline='')
         writer = csv.writer(output)
         writer.writerow(('user_id', 'snowballs', 'cocoa', 'snow_daddy_shields', 'recoverable_points', 'coal'))
-        for user_id in sorted(inventories.keys() | combat_states.keys()):
-            inventory = inventories.get(user_id, {})
-            state = combat_states.get(user_id, inventory)
-            writer.writerow((
-                user_id, inventory.get('snowballs', 0), state.get('cocoa', 0),
-                state.get('shield', 0), state.get('lost', 0), inventory.get('coal', 0),
-            ))
+        for uid, row in rows.items():
+            writer.writerow((uid, row['snowballs'], row['cocoa'], row['shields'], row['recoverable'], row['coal']))
         await ctx.send(file=discord.File(
             io.BytesIO(output.getvalue().encode('utf-8')), filename='snowballfight-inventory.csv',
         ))
