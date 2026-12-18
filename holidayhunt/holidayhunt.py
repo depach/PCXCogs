@@ -1021,17 +1021,24 @@ class HolidayHunt(commands.Cog):
         ))
 
     @holiday.command(name='leaderboard')
-    async def leaderboard(self, ctx: commands.Context):
-        """Show the top 10 HolidayHunt players in this server."""
+    async def leaderboard(self, ctx: commands.Context, count: int = 10):
+        """Show the top HolidayHunt players. Choose 1–100 entries (default 10)."""
         private = ctx.interaction is not None
+        if not 1 <= count <= 100:
+            return await ctx.send('Choose between 1 and 100 entries.', ephemeral=private)
         if private:
             await ctx.defer(ephemeral=True)
         members = await self.config.all_members(ctx.guild)
         rows = sorted(members.items(), key=lambda row: (row[1]['score']['points'], row[1]['score']['gifts']), reverse=True)
-        lines = [f'{i}. <@{uid}> — **{data["score"]["points"]} points**' for i,(uid,data) in enumerate(rows[:10],1) if data['score']['points'] > 0]
-        embed = discord.Embed(title="🏆 Santa's Nice List", description='\n'.join(lines) or 'No gifts collected yet!', color=0xFFD700)
-        file = self.art(embed, 'leaderboard.png')
-        await ctx.send(
-            embed=embed, ephemeral=private, allowed_mentions=discord.AllowedMentions.none(),
-            **({'file': file} if file else {}),
-        )
+        lines = [
+            f'{i}. <@{uid}> — **{data["score"]["points"]} points**'
+            for i, (uid, data) in enumerate(rows[:count], 1) if data['score']['points'] > 0
+        ]
+        rankings = '\n'.join(lines) or 'No gifts collected yet!'
+        for index, page in enumerate(pagify(rankings, page_length=4000)):
+            embed = discord.Embed(title="🏆 Santa's Nice List", description=page, color=0xFFD700)
+            file = self.art(embed, 'leaderboard.png') if index == 0 else None
+            await ctx.send(
+                embed=embed, ephemeral=private, allowed_mentions=discord.AllowedMentions.none(),
+                **({'file': file} if file else {}),
+            )
