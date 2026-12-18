@@ -451,10 +451,10 @@ class SnowballFight(commands.Cog):
 
     @snow.command(name='leaderboard', with_app_command=False)
     @commands.mod()
-    async def leaderboard(self, ctx: commands.Context, count: int = 10, sort_by: str = 'snowballs'):
+    async def leaderboard(self, ctx: commands.Context, sort_by: str = 'snowballs', count: int = 10):
         """Rank 1–100 players by snowballs (default), coal, cocoa, shields, or recoverable points.
 
-        Example: [p]snow leaderboard 25 coal
+        Example: [p]snow leaderboard coal 25
         """
         if not 1 <= count <= 100:
             return await ctx.send('Choose between 1 and 100 entries.')
