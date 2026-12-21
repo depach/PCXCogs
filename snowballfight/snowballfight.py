@@ -25,7 +25,7 @@ CLAIMED_LIFETIME = 60
 DROP_CLEANUP_RETRY = 300
 TEST_IMMUNITY_SECONDS = 120
 SHIELD_TITLE = '🛡️ Not on Daddy’s watch!'
-ITEMS = [('snowball', 66), ('stash', 16), ('cocoa', 16), ('shield', 1), ('coal', 1)]
+ITEMS = [('snowball', 40), ('stash', 0), ('cocoa', 20), ('shield', 0), ('coal', 40)]
 TITLES = {
     'snowball': '❄️ Snowball!',
     'stash': '☃️ Snowball stash!',
