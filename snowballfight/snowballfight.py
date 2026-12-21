@@ -503,7 +503,7 @@ class SnowballFight(commands.Cog):
 
     @snow.command(name='throw')
     async def throw(self, ctx: commands.Context, target: discord.Member, item: Literal['snowball', 'coal'] = 'snowball'):
-        """Throw a snowball or choose coal for 10× damage through Snow Daddy shields and immunity."""
+        """Throw a snowball or choose coal for 5× damage through Snow Daddy shields and immunity."""
         await ctx.defer()
         coal = item == 'coal'
         key = 'coal' if coal else 'snowballs'
@@ -540,7 +540,7 @@ class SnowballFight(commands.Cog):
             roll = random.randrange(100)
             damage = s['damage'] if roll < 85 else (0 if roll < 90 else s['critical'])
             if coal:
-                damage *= 10
+                damage *= 5
             attacker = self.config.member(ctx.author)
             async with attacker.all() as data:
                 data[key] -= 1
