@@ -242,7 +242,9 @@ class SnowballFight(commands.Cog):
         if item == 'coal':
             description += '\nChoose coal in `/snow throw` to bypass Snow Daddy’s protection.'
         embed = discord.Embed(title=TITLES[item], description=description, color=SNOW_EMBED_COLOR)
-        message = await channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+        message = await channel.send(
+            embed=embed, view=view, silent=True, allowed_mentions=discord.AllowedMentions.none(),
+        )
         self.views.add(view)
         expires_at = message.created_at.timestamp() + DROP_LIFETIME
         source = f'Manual drop by {actor.mention}' if actor is not None else 'Automatic drop'
@@ -978,7 +980,7 @@ class SnowballFight(commands.Cog):
                 await ctx.send(f'The storm stopped after {posted} of {number} drops in {channel.mention}.')
                 return
 
-        await ctx.send(f'Posted {number} collectible drop(s) in {channel.mention}.')
+        await ctx.send(f'Posted {number} collectible drop(s) in {channel.mention}.', silent=True)
 
     @snow.command(name='interval', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)

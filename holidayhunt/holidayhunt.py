@@ -499,7 +499,7 @@ class HolidayHunt(commands.Cog):
         thumbnail = attach_thumbnail(embed, view.thumbnail)
         files = [file for file in (art, thumbnail) if file is not None]
         kwargs = {'files': files} if files else {}
-        message = await channel.send(embed=embed, view=view, **kwargs)
+        message = await channel.send(embed=embed, view=view, silent=True, **kwargs)
         self.views.add(view)
         expires_at = message.created_at.timestamp() + GIFT_LIFETIME
         guild_id = channel.guild.id
@@ -972,7 +972,7 @@ class HolidayHunt(commands.Cog):
                 await ctx.send(f'The storm stopped after {posted} of {number} drops in {channel.mention}.')
                 return
 
-        await ctx.send(f'Posted {number} gift drop(s) in {channel.mention}.')
+        await ctx.send(f'Posted {number} gift drop(s) in {channel.mention}.', silent=True)
 
     @holiday.command(name='interval', with_app_command=False)
     @commands.admin_or_permissions(administrator=True)
