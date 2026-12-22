@@ -25,7 +25,7 @@ CLAIMED_LIFETIME = 60
 DROP_CLEANUP_RETRY = 300
 TEST_IMMUNITY_SECONDS = 120
 SHIELD_TITLE = '🛡️ Not on Daddy’s watch!'
-ITEMS = [('snowball', 40), ('stash', 0), ('cocoa', 20), ('shield', 0), ('coal', 40)]
+ITEMS = [('snowball', 75), ('stash', 0), ('cocoa', 20), ('shield', 0), ('coal', 5)]
 TITLES = {
     'snowball': '❄️ Snowball!',
     'stash': '☃️ Snowball stash!',
@@ -429,6 +429,57 @@ class SnowballFight(commands.Cog):
             f"🛡️ Snow Daddy: {state['shield']} | Recoverable points: {state['lost']}",
             ephemeral=private,
         )
+
+    @snow.command(name='add', with_app_command=False)
+    @commands.mod()
+    async def add_items(self, ctx, member: discord.Member, item: str, amount: int = 1):
+        """Give a member snowballs, coal, cocoa, shields, or stashes (3 snowballs each)."""
+        await self.adjust_inventory(ctx, member, item, amount, remove=False)
+
+    @snow.command(name='remove', with_app_command=False)
+    @commands.mod()
+    async def remove_items(self, ctx, member: discord.Member, item: str, amount: int = 1):
+        """Remove snowballs, coal, cocoa, shields, or stashes (3 snowballs each)."""
+        await self.adjust_inventory(ctx, member, item, amount, remove=True)
+
+    async def adjust_inventory(self, ctx, member, item, amount, *, remove):
+        if amount <= 0:
+            return await ctx.send('Enter a positive quantity.')
+        item = item.casefold()
+        aliases = {'snowball': 'snowballs', 'shields': 'shield', 'snowdaddy': 'shield', 'stashes': 'stash'}
+        item = aliases.get(item, item)
+        if item == 'stash':
+            item, amount = 'snowballs', amount * 3
+        if item not in ('snowballs', 'coal', 'cocoa', 'shield'):
+            return await ctx.send('Choose snowballs, stash, coal, cocoa, or shield.')
+        change = -amount if remove else amount
+        async with self.lock(ctx.guild.id):
+            limit = await self.config.guild(ctx.guild).inventory_limit()
+            inventory = self.config.member(member).all
+            if item in ('cocoa', 'shield'):
+                hunt = self.hunt()
+                if hunt is None:
+                    return await ctx.send('Load HolidayHunt to adjust cocoa or shields.')
+                legacy = await inventory()
+                inventory = hunt.config.member(member).score
+            else:
+                legacy = None
+            async with inventory() as data:
+                state = self.combat_state(data, legacy) if legacy is not None else data
+                before = state[item]
+                after = before + change
+                if after < 0:
+                    error = f'Only {before} available. Nothing removed.'
+                elif not remove and after > limit:
+                    error = f'This would exceed the limit of {limit}. Current count is {before}. Nothing added.'
+                else:
+                    error = None
+                    state[item] = after
+        if error:
+            return await ctx.send(error)
+        message = f'{member.mention} · **{change:+d} {item}** · {before} → {after}'
+        await self.audit(ctx.guild, f'**Inventory adjusted** by {ctx.author.mention} · {message}')
+        await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
 
     async def inventory_rows(self, guild, hunt):
         """Combine member inventories and HolidayHunt combat data for this server."""
