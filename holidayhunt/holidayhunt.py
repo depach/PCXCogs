@@ -229,6 +229,37 @@ class HolidayHuntPanel(discord.ui.View):
         message = await self.cog.configure_log_channel(interaction.guild, 0)
         await self.refresh(interaction, message)
 
+    @discord.ui.button(label='Toggle Point Gifting', style=discord.ButtonStyle.secondary, row=4)
+    async def toggle_gifting(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        message = await self.cog.configure_gifting(interaction.guild)
+        await self.refresh(interaction, message)
+
+    @discord.ui.button(label='Point Gift Limit', style=discord.ButtonStyle.secondary, row=4)
+    async def gift_limit(self, interaction: discord.Interaction, button: discord.ui.Button):
+        limit = await self.cog.config.guild(interaction.guild).gifting.limit()
+        await interaction.response.send_modal(PointGiftLimit(self, limit))
+
+
+class PointGiftLimit(discord.ui.Modal, title='Point gift limit'):
+    def __init__(self, panel, limit):
+        super().__init__(timeout=300)
+        self.panel = panel
+        self.limit = discord.ui.TextInput(label='Total points each member can send', default=str(limit))
+        self.add_item(self.limit)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await self.panel.interaction_check(interaction)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            limit = int(self.limit.value)
+        except ValueError:
+            return await interaction.response.send_message('Enter a whole number.', ephemeral=True)
+        await interaction.response.defer()
+        message = await self.panel.cog.configure_gifting(interaction.guild, limit=limit)
+        await self.panel.refresh(interaction, message)
+
 
 class HolidayHuntInterval(discord.ui.Modal, title='Gift drop interval'):
     def __init__(self, panel, settings):
@@ -407,6 +438,7 @@ class HolidayHunt(commands.Cog):
             channel=0, channels=[], enabled=False, minimum=300, maximum=900, log_channel=0,
             gift_name=DEFAULT_GIFT_NAME, gift_emoji=DEFAULT_GIFT_EMOJI,
             gift_sender=DEFAULT_GIFT_SENDER, gift_message=DEFAULT_GIFT_MESSAGE,
+            gifting={'enabled': False, 'limit': 0},
         )
         self.config.register_member(score={'points':0, 'gifts':0})
         self.tasks = {}
@@ -808,11 +840,13 @@ class HolidayHunt(commands.Cog):
         if channel_limit is not None and len(channel_ids) > channel_limit:
             channels += f'\n…and {len(channel_ids) - channel_limit} more. Use `holiday settings` for the full list.'
         gift_name = discord.utils.escape_markdown(settings['gift_name'])
+        gifting = settings['gifting']
         return (
             '**HolidayHunt settings**\n'
             f'Automatic drops are **{status}**. '
             f'The interval is **{settings["minimum"]}–{settings["maximum"]} seconds**.\n'
             f'Logging channel: {log_channel}\n'
+            f'Point gifting: **{"on" if gifting["enabled"] else "off"}** · {gifting["limit"]} points total per sender\n'
             f'Gift appearance: {settings["gift_emoji"]} {gift_name}\n\n'
             f'**Drop channels**\n{channels}'
         )
@@ -992,6 +1026,74 @@ class HolidayHunt(commands.Cog):
         async with self.config.guild(guild).all() as settings:
             settings['minimum'], settings['maximum'] = minimum, maximum
 
+    async def configure_gifting(self, guild, *, enabled=None, limit=None):
+        async with self.config.guild(guild).gifting() as settings:
+            if limit is not None:
+                if limit < 1:
+                    return 'Enter a positive total gift limit.'
+                settings['limit'] = limit
+                return f'Each member can gift up to {limit} points in total, including previous gifts.'
+            if enabled is None:
+                enabled = not settings['enabled']
+            if enabled and not settings['limit']:
+                return 'Set a positive point gift limit before enabling gifting.'
+            settings['enabled'] = enabled
+            return 'Point gifting enabled.' if enabled else 'Point gifting disabled.'
+
+    @holiday.command(name='giftlimit', with_app_command=False)
+    @commands.admin_or_permissions(administrator=True)
+    async def gift_limit(self, ctx, limit: int):
+        """Set the cumulative number of points each member can send in this server."""
+        await ctx.send(await self.configure_gifting(ctx.guild, limit=limit))
+
+    @holiday.command(name='gifting', with_app_command=False)
+    @commands.admin_or_permissions(administrator=True)
+    async def gifting(self, ctx, enabled: bool):
+        """Turn point gifting on or off without resetting totals."""
+        await ctx.send(await self.configure_gifting(ctx.guild, enabled=enabled))
+
+    async def transfer_points(self, sender, recipient, amount):
+        if amount <= 0:
+            return 'Enter a positive number of points.'
+        if recipient.bot or sender.id == recipient.id or sender.guild != recipient.guild:
+            return 'Choose another player in this server.'
+        gifting = self.config.guild(sender.guild).gifting
+        source = self.config.member(sender).score
+        destination = self.config.member(recipient).score
+        # Serialize transfers and settings changes per guild. Claims and combat use these score locks.
+        async with gifting.get_lock():
+            settings = await gifting()
+            if not settings['enabled']:
+                return 'Point gifting is disabled in this server.'
+            async with source.get_lock(), destination.get_lock():
+                before = await source()
+                sent = before.get('points_sent', 0)
+                remaining = max(0, settings['limit'] - sent)
+                if amount > remaining:
+                    return f'You can gift up to {remaining} more points in this server.'
+                if amount > before['points']:
+                    return f'You only have {before["points"]} points.'
+                received = await destination()
+                await source.set({**before, 'points': before['points'] - amount, 'points_sent': sent + amount})
+                try:
+                    await destination.set({**received, 'points': received['points'] + amount})
+                except (Exception, asyncio.CancelledError):
+                    await source.set(before)
+                    raise
+        await self.send_gift_log(
+            sender.guild.id, f'**Points gifted** · {sender.mention} → {recipient.mention} · {amount} points',
+        )
+        return f'🎁 You gifted **{amount} points** to {recipient.mention}. You can gift {remaining - amount} more.'
+
+    @holiday.command(name='gift')
+    async def gift(self, ctx: commands.Context, recipient: discord.Member, amount: int):
+        """Give another member points from your HolidayHunt balance."""
+        private = ctx.interaction is not None
+        if private:
+            await ctx.defer(ephemeral=True)
+        message = await self.transfer_points(ctx.author, recipient, amount)
+        await ctx.send(message, ephemeral=private, allowed_mentions=discord.AllowedMentions.none())
+
     @holiday.command(name='points')
     async def points(self, ctx: commands.Context):
         """Show your HolidayHunt points and presents."""
@@ -999,10 +1101,13 @@ class HolidayHunt(commands.Cog):
         if private:
             await ctx.defer(ephemeral=True)
         score = await self.config.member(ctx.author).score()
-        await ctx.send(
-            f"🎁 {ctx.author.mention}: **{score['points']} points**, {score['gifts']} presents.",
-            ephemeral=private,
-        )
+        message = f"🎁 {ctx.author.mention}: **{score['points']} points**, {score['gifts']} presents."
+        if private:
+            settings = await self.config.guild(ctx.guild).gifting()
+            if settings['enabled']:
+                remaining = max(0, settings['limit'] - score.get('points_sent', 0))
+                message += f'\nRemaining gift allowance: **{remaining} points**.'
+        await ctx.send(message, ephemeral=private)
 
     @holiday.command(name='exportpoints', aliases=['export'], with_app_command=False)
     @commands.guild_only()
