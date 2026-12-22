@@ -1094,6 +1094,33 @@ class HolidayHunt(commands.Cog):
         message = await self.transfer_points(ctx.author, recipient, amount)
         await ctx.send(message, ephemeral=private, allowed_mentions=discord.AllowedMentions.none())
 
+    @holiday.command(name='pointsadd', with_app_command=False)
+    @commands.mod()
+    async def points_add(self, ctx, member: discord.Member, amount: int):
+        """Add points to a member's HolidayHunt balance."""
+        await self.adjust_points(ctx, member, amount, remove=False)
+
+    @holiday.command(name='pointsremove', with_app_command=False)
+    @commands.mod()
+    async def points_remove(self, ctx, member: discord.Member, amount: int):
+        """Remove points from a member without taking their balance below zero."""
+        await self.adjust_points(ctx, member, amount, remove=True)
+
+    async def adjust_points(self, ctx, member, amount, *, remove):
+        if amount <= 0:
+            return await ctx.send('Enter a positive number of points.')
+        change = -amount if remove else amount
+        async with self.config.member(member).score() as score:
+            before = score['points']
+            after = before + change
+            if after >= 0:
+                score['points'] = after
+        if after < 0:
+            return await ctx.send(f'No points removed. This member has only {before} points.')
+        message = f'{member.mention} · **{change:+d} points** · {before} → {after}'
+        await self.send_gift_log(ctx.guild.id, f'**Points adjusted** by {ctx.author.mention} · {message}')
+        await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
+
     @holiday.command(name='points')
     async def points(self, ctx: commands.Context):
         """Show your HolidayHunt points and presents."""
