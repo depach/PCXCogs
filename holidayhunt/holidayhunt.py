@@ -1083,16 +1083,23 @@ class HolidayHunt(commands.Cog):
         await self.send_gift_log(
             sender.guild.id, f'**Points gifted** · {sender.mention} → {recipient.mention} · {amount} points',
         )
-        return f'🎁 You gifted **{amount} points** to {recipient.mention}. You can gift {remaining - amount} more.'
+        return remaining - amount
 
     @holiday.command(name='gift')
     async def gift(self, ctx: commands.Context, recipient: discord.Member, amount: int):
         """Give another member points from your HolidayHunt balance."""
-        private = ctx.interaction is not None
-        if private:
+        if ctx.interaction is not None:
             await ctx.defer(ephemeral=True)
-        message = await self.transfer_points(ctx.author, recipient, amount)
-        await ctx.send(message, ephemeral=private, allowed_mentions=discord.AllowedMentions.none())
+        result = await self.transfer_points(ctx.author, recipient, amount)
+        if isinstance(result, str):
+            return await ctx.send(result, ephemeral=ctx.interaction is not None)
+        if ctx.interaction is not None:
+            # Complete the private deferred response before posting a public follow-up.
+            await ctx.interaction.edit_original_response(content=f'Remaining gift allowance: **{result} points**.')
+        await ctx.send(
+            f'🎁 {ctx.author.mention} gifted **{amount} points** to {recipient.mention}!',
+            ephemeral=False, allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     @holiday.command(name='pointsadd', with_app_command=False)
     @commands.mod()
